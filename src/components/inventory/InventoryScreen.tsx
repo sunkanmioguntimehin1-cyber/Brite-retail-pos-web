@@ -8,7 +8,10 @@ import { StockAdjustmentForm } from './StockAdjustmentForm';
 import { AddInventoryModal } from './AddInventoryModal';
 import { SidePanel } from '@/components/ui/SidePanel';
 import { StockHistoryPanel } from './StockHistoryPanel';
-import { useProducts, useStockMovements, useAdjustStock, useSetStockTarget, useCreateProduct, useBranches, getProductCategoryName } from '@/lib/hooks';
+import { useProductsPaged, useStockMovements, useAdjustStock, useSetStockTarget, useCreateProduct, useBranches, getProductCategoryName } from '@/lib/hooks';
+import { SectionBar } from '@/components/shared/SectionBar';
+import { Pagination } from '@/components/shared/Pagination';
+import toast from 'react-hot-toast';
 // A `<select>` needs a value, so "no location" is a sentinel rather than ''.
 import { ALL_LOCATIONS_SENTINEL as ALL_LOCATIONS, toBranchQueryId } from '@/lib/utils/branchQuery';
 import { useCan } from '@/lib/auth/can';
@@ -16,6 +19,9 @@ import { useCan } from '@/lib/auth/can';
 export function InventoryScreen() {
   const { has } = useCan();
   const canViewCost = has('products:cost');
+  // The backend gates the inventory export behind stock:manage; mirror it so
+  // cashiers never see a button that would only 403.
+  const canExport = has('stock:manage');
   const { data: branches = [] } = useBranches();
   const [locationId, setLocationId] = useState<string>(ALL_LOCATIONS);
   const selectedBranch = branches.find((b) => b.id === locationId);
@@ -29,7 +35,10 @@ export function InventoryScreen() {
 
   // `branchId` scopes `stock` to one location, which is also the location an
   // adjustment from this screen would hit.
-  const { data: products = [], isLoading } = useProducts({ branchId });
+  const [page, setPage] = useState(1);
+  const { data: paged, isLoading, isFetching } = useProductsPaged({ branchId, page, limit: 25 });
+  const products = paged?.items ?? [];
+  const pagination = paged?.pagination ?? { page, limit: 25, total: products.length, pages: 1 };
   const adjustStock = useAdjustStock();
   const setStockTarget = useSetStockTarget();
   const createProduct = useCreateProduct();
@@ -41,6 +50,7 @@ export function InventoryScreen() {
 
   const stockLogs: StockLog[] = useMemo(() => movements.map(m => ({
     id: m.id,
+    productId: m.productId,
     time: new Date(m.createdAt).toLocaleString(),
     type: m.type,
     product: m.productName,
@@ -93,16 +103,28 @@ export function InventoryScreen() {
   const outOfStockCount = inventory.filter(item => item.status === 'out').length;
 
   /**
-   * The form carries its own product dropdown keyed by product code, so the
-   * target has to be resolved from the submitted data — not from whichever row
-   * last opened the panel.
+   * The form carries its own product dropdown keyed by product ID (codes
+   * were not unique historically, so resolving by code could adjust the
+   * wrong product), so the target is resolved from the submitted id — not
+   * from whichever row last opened the panel.
+   *
+   * The panel closes only on success. On failure the error propagates to
+   * the form, which keeps its values; the API interceptor toasts the
+   * reason. Closing on settle (the old behaviour) hid failures behind a
+   * panel that looked like it had worked.
    */
-  const handleStockAdjustment = (data: StockAdjustmentFormData) => {
-    const target = inventory.find(item => item.productCode === data.productCode);
-    if (!target) return;
+  const handleStockAdjustment = async (data: StockAdjustmentFormData) => {
+    const target = inventory.find(item => item.id === data.productId);
+    if (!target) {
+      toast.error('Selected product is no longer in the list — reopen the panel and try again');
+      throw new Error('Adjustment target not found');
+    }
 
     const qty = parseInt(data.quantity, 10);
-    if (Number.isNaN(qty)) return;
+    if (Number.isNaN(qty)) {
+      toast.error('Quantity must be a whole number');
+      throw new Error('Invalid adjustment quantity');
+    }
 
     // The backend only distinguishes "set to an absolute value" from
     // "add a (possibly negative) delta", so removals must arrive negative.
@@ -123,25 +145,28 @@ export function InventoryScreen() {
         type = 'adjust';
     }
 
-    adjustStock.mutate(
-      { productId: target.id, adjustment, type, branchId: selectedBranch?.id },
-      { onSettled: () => setIsAdjustPanelOpen(false) }
-    );
-
-    // The form doubles as the place to set this location's reorder target for
-    // the product. It runs alongside the adjustment so a restock lands with the
-    // new threshold already in place.
+    // The form doubles as the place to set this location's reorder target
+    // for the product. The target is set FIRST: it is idempotent, so if
+    // the adjustment then fails and the user resubmits from the still-open
+    // panel, re-setting the target is harmless — whereas re-running a
+    // successful adjustment would move the stock twice.
     if (data.minQuantity && selectedBranch) {
-      setStockTarget.mutate({
+      await setStockTarget.mutateAsync({
         productId: target.id,
         branchId: selectedBranch.id,
         minQuantity: parseInt(data.minQuantity, 10),
       });
     }
+
+    await adjustStock.mutateAsync(
+      { productId: target.id, adjustment, type, branchId: selectedBranch?.id }
+    );
+
+    setIsAdjustPanelOpen(false);
   };
 
   /** "Add Inventory" creates a real product; fields with no schema column are not collected. */
-  const handleAddInventory = (item: {
+  const handleAddInventory = async (item: {
     productCode: string;
     name: string;
     price: number;
@@ -149,25 +174,43 @@ export function InventoryScreen() {
     onHand: number;
     reorder: number;
   }) => {
-    createProduct.mutate(
-      {
-        name: item.name,
-        sku: item.productCode,
-        price: item.price,
-        costPrice: item.costPrice,
-        stock: item.onHand,
-        lowStockThreshold: item.reorder,
-      },
-      { onSettled: () => setIsAddModalOpen(false) }
-    );
+    // Awaited by the modal, which closes only when this resolves — a
+    // duplicate SKU (409) now keeps the form open with the error toasted
+    // instead of closing as if the product had been created.
+    await createProduct.mutateAsync({
+      name: item.name,
+      sku: item.productCode,
+      price: item.price,
+      costPrice: item.costPrice,
+      stock: item.onHand,
+      lowStockThreshold: item.reorder,
+    });
   };
 
   const handleViewHistory = (item: InventoryItem) => {
     setHistoryItem(item);
   };
 
+  /** Prints a single stock label in its own window, not the whole app. */
   const handlePrint = (item: InventoryItem) => {
-    window.print();
+    const win = window.open('', '_blank', 'width=360,height=320');
+    if (!win) {
+      toast.error('Pop-up blocked — allow pop-ups to print the label');
+      return;
+    }
+    const esc = (v: string) => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    win.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Label ${esc(item.productCode)}</title>
+      <style>@page{margin:6mm}body{font-family:ui-monospace,Menlo,monospace;color:#000;max-width:70mm}
+      h1{font-size:15px;margin:0 0 4px}.row{display:flex;justify-content:space-between;font-size:12px;margin:2px 0}</style></head>
+      <body><h1>${esc(item.name)}</h1>
+      <div class="row"><span>Code</span><span>${esc(item.productCode)}</span></div>
+      <div class="row"><span>Category</span><span>${esc(item.category)}</span></div>
+      <div class="row"><span>${esc(onHandLabel)}</span><span>${item.onHand}</span></div>
+      <div class="row"><span>Reorder at</span><span>${item.reorder}</span></div>
+      </body></html>`);
+    win.document.close();
+    win.focus();
+    win.setTimeout(() => { win.print(); win.close(); }, 150);
   };
 
   const handleExportXlsx = async () => {
@@ -197,12 +240,13 @@ export function InventoryScreen() {
 
   return (
     <div className="flex flex-col gap-4">
+      <SectionBar title="Stock levels" />
       <div className="grid grid-cols-4 gap-3">
         {[
-          { label: 'Total Products', value: inventory.length.toString(), color: 'text-blue-400'    },
-          { label: 'Total Units',    value: totalUnits.toLocaleString(), color: 'text-[var(--text)]'   },
-          { label: 'Low Stock',     value: lowStockCount.toString(),    color: 'text-amber-400'   },
-          { label: 'Out of Stock',  value: outOfStockCount.toString(), color: 'text-red-400'     },
+          { label: 'Total Products', value: pagination.total.toString(), color: 'text-[var(--primary)]'    },
+          { label: 'Units (this page)',    value: totalUnits.toLocaleString(), color: 'text-[var(--text)]'   },
+          { label: 'Low Stock (this page)',     value: lowStockCount.toString(),    color: 'text-[var(--warning)]'   },
+          { label: 'Out of Stock (this page)',  value: outOfStockCount.toString(), color: 'text-[var(--danger)]'     },
         ].map(c => (
           <div key={c.label} className="bg-[var(--surface-2)] border border-[var(--border)] rounded-xl p-4">
             <div className="text-[10px] text-subtle font-bold uppercase tracking-widest mb-1.5">{c.label}</div>
@@ -217,9 +261,9 @@ export function InventoryScreen() {
             <IconStore size={14} />
           </span>
           <select
-            className="h-9 pl-8 pr-8 bg-[var(--surface-2)] border border-[var(--border-strong)] rounded-lg text-[var(--text)] text-[13px] font-semibold outline-none focus:border-blue-500 transition-all appearance-none cursor-pointer bg-[image:url('data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2212%22 height=%2212%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22%2364748B%22 stroke-width=%222%22><path d=%22M6 9l6 6 6-6%22/></svg>')] bg-no-repeat bg-[position:right_10px_center]"
+            className="h-9 pl-8 pr-8 bg-[var(--surface-2)] border border-[var(--border-strong)] rounded-lg text-[var(--text)] text-[13px] font-semibold outline-none focus:border-[var(--primary)] transition-all appearance-none cursor-pointer bg-[image:url('data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2212%22 height=%2212%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22%2364748B%22 stroke-width=%222%22><path d=%22M6 9l6 6 6-6%22/></svg>')] bg-no-repeat bg-[position:right_10px_center]"
             value={locationId}
-            onChange={(e) => setLocationId(e.target.value)}
+            onChange={(e) => { setLocationId(e.target.value); setPage(1); }}
             aria-label="Stock location"
           >
             <option value={ALL_LOCATIONS}>All locations (company total)</option>
@@ -230,7 +274,7 @@ export function InventoryScreen() {
             ))}
           </select>
         </div>
-        {selectedBranch && (
+        {selectedBranch && canExport && (
           <button
             onClick={handleExportXlsx}
             className="h-9 flex items-center gap-1.5 px-3.5 bg-[var(--surface-2)] border border-[var(--border-strong)] text-muted hover:text-[var(--text)] rounded-lg text-[13px] font-semibold transition-all"
@@ -257,13 +301,23 @@ export function InventoryScreen() {
         onAdjustStock={() => setIsAdjustPanelOpen(true)}
         onViewHistory={handleViewHistory}
         onPrint={handlePrint}
-        onExport={selectedBranch ? handleExportXlsx : undefined}
+        onExport={selectedBranch && canExport ? handleExportXlsx : undefined}
         onHandLabel={onHandLabel}
         showTotal={!!selectedBranch}
         adjustDisabledReason={
           selectedBranch ? undefined : 'Select a single location to adjust its stock'
         }
       />
+
+      <div className="overflow-hidden rounded-xl border border-[var(--border)]">
+        <Pagination
+          pagination={pagination}
+          showing={inventory.length}
+          noun="products"
+          onPageChange={setPage}
+          isFetching={isFetching}
+        />
+      </div>
 
       <AddInventoryModal
         isOpen={isAddModalOpen}
@@ -290,7 +344,7 @@ export function InventoryScreen() {
                 const form = document.getElementById('stock-adjustment-form');
                 if (form) form.dispatchEvent(new Event('submit', { bubbles: true }));
               }}
-              className="h-9 px-4 bg-blue-500 hover:bg-blue-600 text-white rounded-lg text-[13px] font-semibold shadow-[0_2px_8px_rgba(59,130,246,0.3)] transition-all"
+              className="h-9 px-4 bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-white rounded-lg text-[13px] font-semibold shadow-sm transition-all"
             >
               Apply to {selectedBranch ? (selectedBranch.type === 'head_office' ? 'HQ' : selectedBranch.name) : 'Head Office'}
             </button>

@@ -18,7 +18,7 @@ interface AddInventoryModalProps {
     costPrice?: number;
     onHand: number;
     reorder: number;
-  }) => void;
+  }) => Promise<void> | void;
 }
 
 const generateProductCode = (): string => {
@@ -75,21 +75,27 @@ export function AddInventoryModal({ isOpen, onClose, canViewCost = true, onAdd }
     return !hasErrors;
   };
 
-  const onFormSubmit = (formData: InventoryFormData) => {
+  const onFormSubmit = async (formData: InventoryFormData) => {
     if (!validateForm(formData)) return;
 
     const costPrice = parseFloat(formData.costPrice);
 
-    onAdd({
-      // Reuse the code already shown in the form. Generating a second one here
-      // saved the product under a code the user never saw.
-      productCode: formData.productCode.trim() || generateProductCode(),
-      name: formData.name.trim(),
-      price: parseFloat(formData.price) || 0,
-      costPrice: Number.isNaN(costPrice) ? undefined : costPrice,
-      onHand: parseInt(formData.onHand) || 0,
-      reorder: parseInt(formData.reorder) || 0,
-    });
+    try {
+      await onAdd({
+        // Reuse the code already shown in the form. Generating a second one here
+        // saved the product under a code the user never saw.
+        productCode: formData.productCode.trim() || generateProductCode(),
+        name: formData.name.trim(),
+        price: parseFloat(formData.price) || 0,
+        costPrice: Number.isNaN(costPrice) ? undefined : costPrice,
+        onHand: parseInt(formData.onHand) || 0,
+        reorder: parseInt(formData.reorder) || 0,
+      });
+    } catch {
+      // Error already toasted by the API interceptor; keep the modal open
+      // with its values so a duplicate code can be corrected in place.
+      return;
+    }
 
     handleClose();
   };
@@ -115,7 +121,7 @@ export function AddInventoryModal({ isOpen, onClose, canViewCost = true, onAdd }
           </button>
           <button
             onClick={handleSubmit(onFormSubmit)}
-            className="h-9 px-4 bg-blue-500 hover:bg-blue-600 text-white rounded-lg text-[13px] font-semibold shadow-[0_2px_8px_rgba(59,130,246,0.3)] transition-all"
+            className="h-9 px-4 bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-white rounded-lg text-[13px] font-semibold shadow-sm transition-all"
           >
             Add Inventory
           </button>

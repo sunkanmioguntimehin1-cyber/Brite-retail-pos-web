@@ -2,6 +2,7 @@
 import { Controller, UseFormReturn } from 'react-hook-form';
 import { useBranches, useRoles } from '@/lib/hooks';
 import { StaffFormData } from './types';
+import { SectionBar, formLabelCls } from '@/components/shared/SectionBar';
 
 interface StaffFormProps {
   control: UseFormReturn<StaffFormData>['control'];
@@ -9,10 +10,10 @@ interface StaffFormProps {
   isEdit?: boolean;
 }
 
-const inputCls = "w-full h-9 px-3 bg-[var(--surface-2)] border border-[var(--border-strong)] rounded-lg text-[var(--text)] text-[13px] placeholder:text-subtle outline-none focus:border-blue-500 transition-all";
-const inputErrorCls = "w-full h-9 px-3 bg-[var(--surface-2)] border border-red-500 rounded-lg text-[var(--text)] text-[13px] placeholder:text-subtle outline-none focus:border-red-500 transition-all";
-const labelCls = "block text-[10px] font-bold uppercase tracking-widest text-subtle mb-1.5";
-const selectCls = "w-full h-9 px-3 bg-[var(--surface-2)] border border-[var(--border-strong)] rounded-lg text-muted text-[13px] outline-none focus:border-blue-500 transition-all appearance-none cursor-pointer pr-7 bg-[image:url('data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2212%22 height=%2212%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22%2364748B%22 stroke-width=%222%22><path d=%22M6 9l6 6 6-6%22/></svg>')] bg-no-repeat bg-[position:right_10px_center]";
+const inputCls = "w-full h-9 px-3 bg-[var(--surface-2)] border border-[var(--border-strong)] rounded-lg text-[var(--text)] text-[13px] placeholder:text-subtle outline-none focus:border-[var(--primary)] transition-all";
+const inputErrorCls = "w-full h-9 px-3 bg-[var(--surface-2)] border border-[var(--danger)] rounded-lg text-[var(--text)] text-[13px] placeholder:text-subtle outline-none focus:border-[var(--danger)] transition-all";
+const labelCls = formLabelCls;
+const selectCls = "w-full h-9 px-3 bg-[var(--surface-2)] border border-[var(--border-strong)] rounded-lg text-muted text-[13px] outline-none focus:border-[var(--primary)] transition-all appearance-none cursor-pointer pr-7 bg-[image:url('data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2212%22 height=%2212%22 viewBox=%220 0 24 24%22 fill=%22none%22 stroke=%22%2364748B%22 stroke-width=%222%22><path d=%22M6 9l6 6 6-6%22/></svg>')] bg-no-repeat bg-[position:right_10px_center]";
 
 export function StaffForm({ control, errors, isEdit }: StaffFormProps) {
   // Only needed for the location dropdown. The backend guarantees a head
@@ -21,7 +22,8 @@ export function StaffForm({ control, errors, isEdit }: StaffFormProps) {
   const { data: roles = [], isLoading: isLoadingRoles } = useRoles();
 
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-4">
+      <SectionBar title="Personal details" />
       <div>
         <label className={labelCls}>Full Name *</label>
         <Controller
@@ -36,7 +38,7 @@ export function StaffForm({ control, errors, isEdit }: StaffFormProps) {
                 className={errors.name ? inputErrorCls : inputCls}
                 placeholder="Enter full name"
               />
-              {errors.name && <span className="text-[11px] text-red-400 mt-1">{errors.name.message}</span>}
+              {errors.name && <span className="text-[11px] text-[var(--danger)] mt-1">{errors.name.message}</span>}
             </>
           )}
         />
@@ -62,12 +64,13 @@ export function StaffForm({ control, errors, isEdit }: StaffFormProps) {
                 className={errors.email ? inputErrorCls : inputCls}
                 placeholder="Enter email address"
               />
-              {errors.email && <span className="text-[11px] text-red-400 mt-1">{errors.email.message}</span>}
+              {errors.email && <span className="text-[11px] text-[var(--danger)] mt-1">{errors.email.message}</span>}
             </>
           )}
         />
       </div>
 
+      <SectionBar title="Role & location" />
       <div>
         <label className={labelCls}>Role *</label>
         <Controller
@@ -85,7 +88,7 @@ export function StaffForm({ control, errors, isEdit }: StaffFormProps) {
             </select>
           )}
         />
-        {errors.role && <span className="text-[11px] text-red-400 mt-1">{errors.role.message}</span>}
+        {errors.role && <span className="text-[11px] text-[var(--danger)] mt-1">{errors.role.message}</span>}
       </div>
 
       <div>
@@ -129,12 +132,13 @@ export function StaffForm({ control, errors, isEdit }: StaffFormProps) {
                 className={errors.phone ? inputErrorCls : inputCls}
                 placeholder="Enter phone number"
               />
-              {errors.phone && <span className="text-[11px] text-red-400 mt-1">{errors.phone.message}</span>}
+              {errors.phone && <span className="text-[11px] text-[var(--danger)] mt-1">{errors.phone.message}</span>}
             </>
           )}
         />
       </div>
 
+      <SectionBar title="Sign-in & POS access" />
       <div>
         <label className={labelCls}>{isEdit ? 'New Password (leave blank to keep current)' : 'Password *'}</label>
         <Controller
@@ -152,7 +156,7 @@ export function StaffForm({ control, errors, isEdit }: StaffFormProps) {
                 className={errors.password ? inputErrorCls : inputCls}
                 placeholder={isEdit ? "Enter new password or leave blank" : "Enter password"}
               />
-              {errors.password && <span className="text-[11px] text-red-400 mt-1">{errors.password.message}</span>}
+              {errors.password && <span className="text-[11px] text-[var(--danger)] mt-1">{errors.password.message}</span>}
             </>
           )}
         />
@@ -176,7 +180,7 @@ export function StaffForm({ control, errors, isEdit }: StaffFormProps) {
                 className={errors.pin ? inputErrorCls : inputCls}
                 placeholder={isEdit ? "Enter new PIN or leave blank" : "Enter 4-6 digit PIN (optional)"}
               />
-              {errors.pin && <span className="text-[11px] text-red-400 mt-1">{errors.pin.message}</span>}
+              {errors.pin && <span className="text-[11px] text-[var(--danger)] mt-1">{errors.pin.message}</span>}
             </>
           )}
         />
