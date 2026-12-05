@@ -11,7 +11,9 @@ import {
 } from '@/components/ui/Icons';
 import { SectionCard, StatCard, EmptyState } from '@/components/ui/Card';
 import { AreaChart, BarList } from '@/components/ui/Chart';
-import { useOrders, useProducts, useStaff, useCustomers, getOrderCustomerName } from '@/lib/hooks';
+import { useOrders, useProducts, useStaff, useCustomers, getOrderCustomerName, getOrderStaffName, getOrderBranchName } from '@/lib/hooks';
+import { SectionBar } from '@/components/shared/SectionBar';
+import { downloadCsv, datedCsvName } from '@/lib/utils/csv';
 import type { Order } from '@/lib/api/orders';
 import { formatMoney } from '@/lib/utils/currency';
 
@@ -28,13 +30,18 @@ function dayKey(date: Date) {
   return date.toISOString().slice(0, 10);
 }
 
-export function DashboardScreen() {
-  const { data: orders = [], isLoading: ordersLoading } = useOrders();
-  const { data: products = [], isLoading: productsLoading } = useProducts();
-  const { data: staff = [] } = useStaff();
-  const { data: customers = [], isLoading: customersLoading } = useCustomers();
+export function DashboardScreen({ onOpenRegister }: { onOpenRegister?: () => void }) {
+  // Explicit limits: the list endpoints default to 100 rows, so the dashboard
+  // asks for the most recent 100 orders by name (labelled below) and enough
+  // products/staff/customers that the KPI counts are not silently truncated.
+  const { data: orders = [], isLoading: ordersLoading } = useOrders({ limit: 100 });
+  const { data: products = [], isLoading: productsLoading } = useProducts({ limit: 1000 });
+  const { data: staff = [] } = useStaff({ limit: 1000 });
+  const { data: customers = [], isLoading: customersLoading } = useCustomers({ limit: 1000 });
 
   const completed = useMemo(() => orders.filter((o) => o.status === 'completed'), [orders]);
+  const pendingOrders = useMemo(() => orders.filter((o) => o.status === 'pending'), [orders]);
+  const pendingTotal = pendingOrders.reduce((sum, o) => sum + o.total, 0);
   const totalSales = completed.reduce((sum, o) => sum + o.total, 0);
   const averageOrder = completed.length ? totalSales / completed.length : 0;
   const activeProducts = products.filter((p) => p.isActive).length;
@@ -94,6 +101,27 @@ export function DashboardScreen() {
   }, [completed]);
 
   const recentOrders = orders.slice(0, 6);
+
+  const handleExport = () => {
+    downloadCsv(
+      datedCsvName('dashboard-orders'),
+      ['Order', 'Date', 'Customer', 'Cashier', 'Branch', 'Items', 'Subtotal (NGN)', 'Tax (NGN)', 'Discount (NGN)', 'Total (NGN)', 'Payment method', 'Status'],
+      orders.map((o) => [
+        o.orderNumber,
+        new Date(o.createdAt).toISOString(),
+        getOrderCustomerName(o) ?? 'Walk-in',
+        getOrderStaffName(o) ?? '',
+        getOrderBranchName(o) ?? '',
+        o.items?.length ?? 0,
+        o.subtotal.toFixed(2),
+        o.tax.toFixed(2),
+        (o.discount ?? 0).toFixed(2),
+        o.total.toFixed(2),
+        o.paymentMethod ?? '',
+        o.status,
+      ]),
+    );
+  };
   const hasRevenue = revenueSeries.some((d) => d.value > 0);
 
   return (
@@ -120,14 +148,22 @@ export function DashboardScreen() {
             </div>
             <p className="mt-2 text-[13px] text-white/75">
               {completed.length} completed orders · {currency(averageOrder)} average basket
+              {' '}· based on the most recent 100 orders
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
-            <button className="btn btn-sm bg-white/15 text-white backdrop-blur hover:bg-white/25">
-              <IconPOS size={14} /> Open register
-            </button>
-            <button className="btn btn-sm bg-white text-[color:var(--primary)] hover:bg-white/90">
-              <IconDownload size={14} /> Export
+            {onOpenRegister && (
+              <button onClick={onOpenRegister} className="btn btn-sm bg-white/15 text-white backdrop-blur hover:bg-white/25">
+                <IconPOS size={14} /> Open register
+              </button>
+            )}
+            <button
+              onClick={handleExport}
+              disabled={orders.length === 0}
+              title="Download the most recent 100 orders as CSV"
+              className="btn btn-sm bg-white text-[color:var(--primary)] hover:bg-white/90 disabled:opacity-50"
+            >
+              <IconDownload size={14} /> Export CSV
             </button>
           </div>
         </div>
@@ -170,6 +206,7 @@ export function DashboardScreen() {
         />
       </div>
 
+      <SectionBar title="Sales overview" />
       {/* Charts */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
         <SectionCard
@@ -194,6 +231,7 @@ export function DashboardScreen() {
         </SectionCard>
       </div>
 
+      <SectionBar title="Orders & stock" />
       {/* Orders + low stock */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
         <SectionCard
@@ -257,10 +295,25 @@ export function DashboardScreen() {
           )}
         </SectionCard>
 
-        <SectionCard title="Low stock" description="Items at or below threshold" bodyClassName="p-3">
-          {lowStock.length ? (
+        <SectionCard
+          title="Needs attention"
+          description="Low stock and unpaid orders, in one place"
+          bodyClassName="p-3"
+        >
+          {pendingOrders.length || lowStock.length ? (
             <ul className="flex flex-col gap-1">
-              {lowStock.slice(0, 6).map((product) => (
+              {pendingOrders.length > 0 && (
+                <li className="flex items-center justify-between gap-3 rounded-xl bg-[var(--warning-soft)] px-3 py-2.5">
+                  <div className="min-w-0">
+                    <div className="truncate text-[13px] font-semibold">
+                      {pendingOrders.length} pending order{pendingOrders.length !== 1 ? 's' : ''}
+                    </div>
+                    <div className="text-[11.5px] text-muted">Awaiting payment or completion</div>
+                  </div>
+                  <span className="badge badge-warning">{currency(pendingTotal)} due</span>
+                </li>
+              )}
+              {lowStock.slice(0, 5).map((product) => (
                 <li
                   key={product.id}
                   className="flex items-center justify-between gap-3 rounded-xl px-3 py-2.5 transition-colors hover:bg-[var(--input-bg)]"
@@ -270,7 +323,7 @@ export function DashboardScreen() {
                     <div className="text-[11.5px] text-subtle">{product.sku ?? 'No SKU'}</div>
                   </div>
                   <span className={`badge ${product.stock === 0 ? 'badge-danger' : 'badge-warning'}`}>
-                    {product.stock} left
+                    {product.stock === 0 ? 'Out of stock' : `Low — ${product.stock} left`}
                   </span>
                 </li>
               ))}
@@ -278,8 +331,8 @@ export function DashboardScreen() {
           ) : (
             <EmptyState
               icon={<IconAlertTriangle size={22} />}
-              title="Stock looks healthy"
-              description="No products have dipped below their low-stock threshold."
+              title="All clear"
+              description="No pending orders and no products below their low-stock threshold."
             />
           )}
         </SectionCard>

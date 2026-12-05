@@ -1,36 +1,43 @@
 'use client';
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useRef } from 'react';
 import {
   IconStore, IconSearch, IconPlus, IconTrash, IconRefresh,
   IconArrowDown, IconAlertTriangle,
 } from '@/components/ui/Icons';
 import { Modal } from '@/components/ui/Modal';
 import {
-  useBranches, useProducts, useTransfers, useCreateTransfer, useCreateBranch, useStaff, useActiveBranch,
+  useBranches, useProducts, useTransfers, useCreateTransfer, useCreateBranch, useActiveBranch,
   getTransferFromName, getTransferToName, getTransferStaffName,
 } from '@/lib/hooks';
 import { AddBranchModal } from '@/components/branches/AddBranchModal';
 import { BranchFormData } from '@/components/branches/types';
 import { useCan } from '@/lib/auth/can';
+import { SectionBar, formLabelCls } from '@/components/shared/SectionBar';
 
 interface DraftLine {
   productId: string;
   quantity: number;
 }
 
-const field = "w-full h-9 px-3 bg-[var(--surface-2)] border border-[var(--border-strong)] rounded-lg text-[var(--text)] text-[13px] outline-none focus:border-blue-500 focus:shadow-[0_0_0_3px_rgba(59,130,246,0.15)] transition-all";
-const label = "block text-[10px] font-bold uppercase tracking-widest text-subtle mb-1.5";
+const field = "w-full h-9 px-3 bg-[var(--surface-2)] border border-[var(--border-strong)] rounded-lg text-[var(--text)] text-[13px] outline-none focus:border-[var(--primary)] focus:shadow-[var(--ring)] transition-all";
+const label = formLabelCls;
 
 const fmtDate = (iso: string) =>
   new Date(iso).toLocaleString(undefined, {
     month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
   });
 
+function newIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) {
+    return crypto.randomUUID();
+  }
+  return `transfer-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
 export function TransfersScreen() {
   const { data: branches = [] } = useBranches();
   const { activeBranch } = useActiveBranch();
   const { data: transfers = [], isLoading, refetch, isFetching } = useTransfers();
-  const { data: staffList = [] } = useStaff({ status: 'active' });
   const createTransfer = useCreateTransfer();
   const { has } = useCan();
   const canTransfer = has('stock:transfer');
@@ -43,7 +50,10 @@ export function TransfersScreen() {
 
   const [fromBranchId, setFromBranchId] = useState('');
   const [toBranchId, setToBranchId] = useState('');
-  const [staffId, setStaffId] = useState('');
+  // One idempotency key per submit attempt: minted when the modal opens,
+  // kept across a failed submit so the retry is recognised as the same
+  // transfer, and regenerated after success so the next transfer is new.
+  const idempotencyKeyRef = useRef<string>('');
   const [notes, setNotes] = useState('');
   const [lines, setLines] = useState<DraftLine[]>([{ productId: '', quantity: 1 }]);
 
@@ -56,7 +66,7 @@ export function TransfersScreen() {
   const openModal = () => {
     setFromBranchId(activeBranch?.id ?? '');
     setToBranchId('');
-    setStaffId('');
+    idempotencyKeyRef.current = newIdempotencyKey();
     setNotes('');
     setLines([{ productId: '', quantity: 1 }]);
     setIsModalOpen(true);
@@ -64,7 +74,7 @@ export function TransfersScreen() {
 
   // Scoped to the source: `stock` is that location's quantity, so the picker
   // only offers goods actually sitting on that shelf.
-  const { data: sourceProducts = [] } = useProducts({ isActive: true, branchId: fromBranchId });
+  const { data: sourceProducts = [] } = useProducts({ isActive: true, branchId: fromBranchId, limit: 1000 });
   const availableProducts = useMemo(
     () => sourceProducts.filter((p) => (p.stock ?? 0) > 0),
     [sourceProducts]
@@ -109,9 +119,11 @@ export function TransfersScreen() {
         fromBranchId,
         toBranchId,
         items,
-        staffId: staffId || undefined,
         notes: notes.trim() || undefined,
+        idempotencyKey: idempotencyKeyRef.current || newIdempotencyKey(),
       });
+      // Success consumes the key; the next submit is a new transfer.
+      idempotencyKeyRef.current = newIdempotencyKey();
       setIsModalOpen(false);
     } catch {
       // The interceptor surfaces the reason (e.g. insufficient stock); the
@@ -131,6 +143,7 @@ export function TransfersScreen() {
 
   return (
     <div className="flex flex-col gap-4">
+      <SectionBar title="Stock transfers between locations" />
       <div className="flex flex-wrap items-center gap-2.5">
         <div className="relative flex-1 min-w-[200px]">
           <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-subtle pointer-events-none">
@@ -164,7 +177,7 @@ export function TransfersScreen() {
       </div>
 
       {branches.length < 2 && (
-        <div className="flex flex-wrap items-center gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-[12px] text-amber-400">
+        <div className="flex flex-wrap items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--warning-soft)] px-4 py-3 text-[12px] text-[var(--warning)]">
           <IconAlertTriangle size={14} className="flex-shrink-0" />
           <span className="flex-1 min-w-[220px]">
             A transfer needs somewhere to move stock <em>to</em>. Every new product
@@ -193,20 +206,21 @@ export function TransfersScreen() {
               <th className="px-4 py-3 text-left text-[10px] font-bold uppercase tracking-widest text-subtle">When</th>
               <th className="px-4 py-3 text-left text-[10px] font-bold uppercase tracking-widest text-subtle">Movement</th>
               <th className="px-4 py-3 text-left text-[10px] font-bold uppercase tracking-widest text-subtle">Items</th>
+              <th className="px-4 py-3 text-left text-[10px] font-bold uppercase tracking-widest text-subtle">Status</th>
               <th className="px-4 py-3 text-left text-[10px] font-bold uppercase tracking-widest text-subtle">By</th>
             </tr>
           </thead>
           <tbody>
             {isLoading && (
               <tr>
-                <td colSpan={4} className="px-4 py-10 text-center text-subtle text-xs">
+                <td colSpan={5} className="px-4 py-10 text-center text-subtle text-xs">
                   Loading transfers…
                 </td>
               </tr>
             )}
             {!isLoading && filtered.length === 0 && (
               <tr>
-                <td colSpan={4} className="px-4 py-10 text-center text-subtle text-xs">
+                <td colSpan={5} className="px-4 py-10 text-center text-subtle text-xs">
                   {search ? 'No transfers match that search.' : 'No stock has been moved between locations yet.'}
                 </td>
               </tr>
@@ -236,6 +250,19 @@ export function TransfersScreen() {
                       </span>
                     ))}
                   </div>
+                </td>
+                <td className="px-4 py-3 whitespace-nowrap">
+                  <span
+                    className={`badge ${
+                      transfer.status === 'completed'
+                        ? 'badge-success'
+                        : transfer.status === 'failed' || transfer.status === 'cancelled'
+                          ? 'badge-danger'
+                          : 'badge-warning'
+                    }`}
+                  >
+                    {transfer.status}
+                  </span>
                 </td>
                 <td className="px-4 py-3 text-[12px] text-subtle whitespace-nowrap">
                   {getTransferStaffName(transfer) ?? '—'}
@@ -271,6 +298,7 @@ export function TransfersScreen() {
         }
       >
         <div className="flex flex-col gap-4">
+          <SectionBar title="Transfer details" />
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <span className={label}>From</span>
@@ -373,7 +401,7 @@ export function TransfersScreen() {
             </div>
 
             {overdraw && (
-              <div className="mt-2 flex items-center gap-1.5 text-[11px] text-red-400">
+              <div className="mt-2 flex items-center gap-1.5 text-[11px] text-[var(--danger)]">
                 <IconAlertTriangle size={12} />
                 Only {stockAtSource.get(overdraw.productId) ?? 0} in stock at the source location.
               </div>
@@ -383,16 +411,9 @@ export function TransfersScreen() {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <span className={label}>Handled by</span>
-              <select
-                className={field}
-                value={staffId}
-                onChange={(e) => setStaffId(e.target.value)}
-              >
-                <option value="">Not recorded</option>
-                {staffList.map((s) => (
-                  <option key={s.id} value={s.id}>{s.name}</option>
-                ))}
-              </select>
+              <div className="flex h-9 items-center text-[12px] text-subtle">
+                Recorded as the signed-in user
+              </div>
             </div>
             <div>
               <span className={label}>Notes</span>

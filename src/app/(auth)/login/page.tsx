@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useLogin } from "@/lib/hooks";
 import { useAuthStore } from "@/store/authStore";
@@ -96,13 +97,13 @@ export default function LoginPage() {
 
         <div className="relative flex items-center gap-6 text-white/70">
           <div>
-            <div className="text-2xl font-bold text-white">12k+</div>
-            <div className="text-[11px] uppercase tracking-widest">Daily orders</div>
+            <div className="text-2xl font-bold text-white">One shop</div>
+            <div className="text-[11px] uppercase tracking-widest">Every branch</div>
           </div>
           <div className="h-8 w-px bg-white/20" />
           <div>
-            <div className="text-2xl font-bold text-white">99.9%</div>
-            <div className="text-[11px] uppercase tracking-widest">Uptime</div>
+            <div className="text-2xl font-bold text-white">₦</div>
+            <div className="text-[11px] uppercase tracking-widest">Naira pricing</div>
           </div>
         </div>
       </div>
@@ -140,7 +141,7 @@ export default function LoginPage() {
             )}
 
             <div>
-              <label htmlFor="email" className="label">Email address</label>
+              <label htmlFor="email" className="form-label">Email address</label>
               <div className="relative">
                 <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-subtle">
                   <IconMail size={15} />
@@ -159,10 +160,14 @@ export default function LoginPage() {
 
             <div>
               <div className="flex items-center justify-between">
-                <label htmlFor="password" className="label">Password</label>
-                <button type="button" className="mb-1.5 text-[11.5px] font-semibold" style={{ color: "var(--primary)" }}>
+                <label htmlFor="password" className="form-label">Password</label>
+                <Link
+                  href="/forgot-password"
+                  className="mb-1.5 text-[11.5px] font-semibold"
+                  style={{ color: "var(--primary)" }}
+                >
                   Forgot password?
-                </button>
+                </Link>
               </div>
               <div className="relative">
                 <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-subtle">

@@ -10,7 +10,7 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en" className="dark h-full">
+    <html lang="en" className="light h-full">
       <body className="h-full antialiased">
         <Providers>{children}</Providers>
         <Toaster 
@@ -18,10 +18,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           toastOptions={{
             duration: 4000,
             style: {
-              background: 'var(--surface-2)',
+              background: 'var(--surface)',
               color: 'var(--text)',
               border: '1px solid var(--border)',
-              borderRadius: '12px',
+              borderRadius: '8px',
               boxShadow: 'var(--shadow-lg)',
               fontSize: '13px',
             },

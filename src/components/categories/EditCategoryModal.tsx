@@ -10,8 +10,6 @@ interface CategoryDisplay {
   description?: string;
   color?: string;
   productCount: number;
-  isActive: boolean;
-  createdAt: string;
 }
 
 interface EditCategoryModalProps {
@@ -38,8 +36,6 @@ export function EditCategoryModal({ isOpen, onClose, category, onUpdate, existin
       reset({
         name: category.name,
         description: category.description || '',
-        emoji: '📦',
-        status: category.isActive ? 'active' : 'inactive',
       });
     }
   }, [category, reset]);
@@ -90,7 +86,7 @@ export function EditCategoryModal({ isOpen, onClose, category, onUpdate, existin
           </button>
           <button 
             onClick={handleSubmit(onFormSubmit)} 
-            className="h-9 px-4 bg-blue-500 hover:bg-blue-600 text-white rounded-lg text-[13px] font-semibold shadow-[0_2px_8px_rgba(59,130,246,0.3)] transition-all"
+            className="h-9 px-4 bg-[var(--primary)] hover:bg-[var(--primary-hover)] text-white rounded-lg text-[13px] font-semibold shadow-sm transition-all"
           >
             Save Changes
           </button>
