@@ -8,8 +8,10 @@ import { DeleteConfirmModal } from './DeleteConfirmModal';
 import { SkeletonTable } from '@/components/ui/Skeleton';
 import {
   useProductsPaged, useCategories, useCreateProduct, useUpdateProduct, useDeleteProduct, Product,
-  getProductCategoryName,
+  useBranches, getProductCategoryName, getProductCategoryId,
 } from '@/lib/hooks';
+import { RequestTransferModal } from '@/components/transfers/RequestTransferModal';
+import { topLevelCategories, childCategories, categoryPathLabel, enabledStones, type ProductStones } from '@/lib/api/products';
 import { SectionBar } from '@/components/shared/SectionBar';
 import { Pagination } from '@/components/shared/Pagination';
 import { downloadCsv, datedCsvName } from '@/lib/utils/csv';
@@ -25,11 +27,42 @@ const ALL = 'All';
  * Module scope on purpose: these were declared below the `filteredProducts`
  * filter that calls them, which threw a TDZ ReferenceError at render time.
  */
-function getProductStatus(p: Product): string {
-  if (!p.isActive) return 'inactive';
-  if (p.stock === 0) return 'out';
-  if (p.stock < (p.lowStockThreshold || 10)) return 'low';
-  return 'active';
+function totalStockOf(p: Product): number {
+  return p.totalStock ?? p.stock ?? 0;
+}
+
+/** "Female · Size 7 ×3" chips for a sized product; null when not sized. */
+function sizeChips(p: Product) {
+  if (!Array.isArray(p.sizeStocks) || p.sizeStocks.length === 0) return null;
+  return (
+    <div className="flex flex-wrap gap-1 mt-1">
+      {p.sex && (
+        <span className="inline-flex items-center px-1.5 py-px rounded text-[10px] font-bold bg-[var(--primary)]/10 text-[var(--primary)] capitalize">
+          {p.sex}
+        </span>
+      )}
+      {p.sizeStocks.map(entry => (
+        <span key={entry.size} className="inline-flex items-center px-1.5 py-px rounded text-[10px] font-semibold bg-[var(--surface-2)] border border-[var(--border)] text-muted tabular-nums">
+          Size {entry.size} ×{entry.quantity}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+/** "Main: Diamond · 0.50ct" chips for enabled stones; null when none. */
+function stoneChips(p: Product) {
+  const stones = enabledStones(p.stones);
+  if (stones.length === 0) return null;
+  return (
+    <div className="flex flex-wrap gap-1 mt-1">
+      {stones.map(stone => (
+        <span key={stone.key} className="inline-flex items-center px-1.5 py-px rounded text-[10px] font-semibold bg-[var(--primary)]/10 text-[var(--primary)]">
+          {stone.label.replace(' stone', '')}: {stone.typeLabel}{stone.details ? ` · ${stone.details}` : ''}
+        </span>
+      ))}
+    </div>
+  );
 }
 
 function statusBadge(s: string, stock?: number) {
@@ -44,14 +77,18 @@ interface AddProductFormData {
   productCode: string;
   description: string;
   size: string;
+  sex?: '' | 'female' | 'male';
+  sizeStocks?: { size: string; quantity: number }[];
+  stones: ProductStones;
   colour: string;
   barcode: string;
   sellingPrice: number;
   cost?: number;
   overheadCost?: number;
   operatingCost?: number;
-  stock: number;
-  categoryId?: string;
+  stock?: number;
+  /** Subcategory id chosen in step 1 of Add Product; never a parent. */
+  categoryId: string;
   isActive?: boolean;
   taxable: boolean;
   image?: string;
@@ -62,18 +99,22 @@ interface UpdateProductFormData {
   name: string;
   description: string;
   size: string;
+  sex?: '' | 'female' | 'male';
+  sizeStocks?: { size: string; quantity: number }[];
+  stones: ProductStones;
   colour: string;
+  barcode: string;
   sellingPrice: number;
   cost?: number;
   overheadCost?: number;
   operatingCost?: number;
-  stock: number;
-  categoryId?: string;
+  stock?: number;
+  categoryId: string;
   isActive?: boolean;
   image?: string;
 }
 
-export function ProductsScreen() {
+export function ProductsScreen({ onOpenCategories }: { onOpenCategories?: () => void } = {}) {
   const [search, setSearch] = useState('');
   // Holds a category *id*: the backend filters with `categoryId = <value>`.
   const [catFilter, setCatFilter] = useState<string>(ALL);
@@ -85,10 +126,28 @@ export function ProductsScreen() {
   const [isDeleteConfirmOpen, setIsDeleteConfirmOpen] = useState(false);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
 
+  const { has, user } = useCan();
+  const canManage = has('products:manage');
+  const canRequest = has('transfers:request');
+  // Branch-scoped callers (branch login / cashier) see stock units per
+  // branch: their own branch by default, other branches read-only so
+  // they can request a transfer. Manager/admin default to company-wide
+  // totals and may pick a branch. The server enforces the same scope.
+  const isBranchScoped = !has('pos:any-branch');
+  const ownBranchId = isBranchScoped ? user?.branchId ?? null : null;
+  const { data: branches = [] } = useBranches();
+  const [branchView, setBranchView] = useState<string | null>(null);
+  const effectiveBranchView = branchView ?? (isBranchScoped ? ownBranchId ?? ALL : ALL);
+  const viewingBranch = branches.find((b) => b.id === effectiveBranchView) ?? null;
+  const viewingOtherBranch =
+    !!viewingBranch && isBranchScoped && viewingBranch.id !== ownBranchId;
+  const [requestProduct, setRequestProduct] = useState<Product | null>(null);
+
   const [page, setPage] = useState(1);
   const { data: paged, isLoading, isFetching } = useProductsPaged({
     category: catFilter !== ALL ? catFilter : undefined,
     search: search || undefined,
+    branchId: effectiveBranchView !== ALL ? effectiveBranchView : undefined,
     page,
     limit: 25,
     withImage: true,
@@ -101,25 +160,37 @@ export function ProductsScreen() {
   const createProduct = useCreateProduct();
   const updateProduct = useUpdateProduct();
   const deleteProduct = useDeleteProduct();
-  const { has } = useCan();
-  const canManage = has('products:manage');
   // Cost, overhead, operating cost and profit are hidden from roles without
   // the cost permission (e.g. Mid Admin), even though they can still manage
   // products.
   const canViewCost = has('products:cost');
 
+  /** Units on the shelf being viewed: the branch's, or company-wide on All. */
+  const unitsOf = (p: Product): number =>
+    effectiveBranchView === ALL ? totalStockOf(p) : p.stock ?? 0;
+  const statusOf = (p: Product): string => {
+    if (!p.isActive) return 'inactive';
+    const units = unitsOf(p);
+    if (units === 0) return 'out';
+    if (units < (p.minQuantity || p.lowStockThreshold || 10)) return 'low';
+    return 'active';
+  };
+
   const filteredProducts = products.filter(p =>
-    (statusFilter === ALL || getProductStatus(p) === statusFilter.toLowerCase()) &&
+    (statusFilter === ALL || statusOf(p) === statusFilter.toLowerCase()) &&
     p.name.toLowerCase().includes(search.toLowerCase())
   );
 
-  const handleAddProduct = (productData: AddProductFormData) => {
+  const handleAddProduct = async (productData: AddProductFormData) => {
     const data: CreateProductData = {
       name: productData.name,
       sku: productData.productCode,
       barcode: productData.barcode,
       description: productData.description,
       size: productData.size,
+      sex: productData.sex,
+      sizeStocks: productData.sizeStocks,
+      stones: productData.stones,
       colour: productData.colour,
       price: productData.sellingPrice,
       costPrice: productData.cost,
@@ -131,17 +202,28 @@ export function ProductsScreen() {
       taxable: productData.taxable,
       image: productData.image,
     };
-    createProduct.mutate(data);
+    // mutateAsync so the Add modal can react to a duplicate-barcode 409
+    // (auto-regenerate / inline error) instead of closing on failure.
+    const created = await createProduct.mutateAsync(data);
+    // Show the saved product straight away: confirms the stored barcode
+    // and puts "Print label" one click from the Add flow.
+    setSelectedProduct(created);
+    setIsViewPanelOpen(true);
+    return created;
   };
 
-  const handleUpdateProduct = (productId: string, productData: UpdateProductFormData) => {
-    updateProduct.mutate({
+  const handleUpdateProduct = async (productId: string, productData: UpdateProductFormData) => {
+    return updateProduct.mutateAsync({
       productId,
       data: {
         name: productData.name,
         sku: productData.productCode,
+        barcode: productData.barcode,
         description: productData.description,
         size: productData.size,
+        sex: productData.sex,
+        sizeStocks: productData.sizeStocks,
+        stones: productData.stones,
         colour: productData.colour,
         price: productData.sellingPrice,
         costPrice: productData.cost,
@@ -186,24 +268,26 @@ export function ProductsScreen() {
   const handleExportCsv = () => {
     downloadCsv(
       datedCsvName('products'),
-      ['Name', 'SKU', 'Barcode', 'Category', 'Price (NGN)', ...(canViewCost ? ['Cost (NGN)'] : []), 'Stock', 'Status', 'Taxable'],
+      ['Name', 'SKU', 'Barcode', 'Category', 'Sizes', 'Stones', 'Price (NGN)', ...(canViewCost ? ['Cost (NGN)'] : []), effectiveBranchView === ALL ? 'Total Stock' : `Units at ${viewingBranch?.name ?? 'branch'}`, 'Status', 'Taxable'],
       filteredProducts.map(p => [
         p.name,
         p.sku ?? '',
         p.barcode ?? '',
-        getProductCategoryName(p) ?? '',
+        categoryPathLabel(categories, getProductCategoryId(p)) ?? getProductCategoryName(p) ?? '',
+        (p.sizeStocks ?? []).map(e => `${p.sex ? `${p.sex} ` : ''}${e.size} x${e.quantity}`).join('; '),
+        enabledStones(p.stones).map(st => `${st.label}: ${st.typeLabel}${st.details ? ` (${st.details})` : ''}`).join('; '),
         p.price.toFixed(2),
         ...(canViewCost ? [(p.costPrice ?? 0).toFixed(2)] : []),
-        p.stock,
-        getProductStatus(p),
+        unitsOf(p),
+        statusOf(p),
         p.taxable !== false ? 'yes' : 'no',
       ]),
     );
   };
 
-  const activeCount = products.filter(p => getProductStatus(p) === 'active').length;
-  const lowStockCount = products.filter(p => getProductStatus(p) === 'low').length;
-  const outOfStockCount = products.filter(p => getProductStatus(p) === 'out').length;
+  const activeCount = products.filter(p => statusOf(p) === 'active').length;
+  const lowStockCount = products.filter(p => statusOf(p) === 'low').length;
+  const outOfStockCount = products.filter(p => statusOf(p) === 'out').length;
 
   return (
     <div className="flex flex-col gap-4">
@@ -240,9 +324,46 @@ export function ProductsScreen() {
               onChange={e => { setSearch(e.target.value); setPage(1); }} 
             />
           </div>
-          <select className={selectCls} value={catFilter} onChange={e => { setCatFilter(e.target.value); setPage(1); }}>
+          <select
+            className={selectCls}
+            value={catFilter}
+            onChange={e => { setCatFilter(e.target.value); setPage(1); }}
+            aria-label="Filter by category (a top-level category includes its subcategories)"
+          >
             <option value={ALL}>All Categories</option>
-            {categories.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+            {topLevelCategories(categories).map(parent => {
+              const children = childCategories(categories, parent.id);
+              const parentOption = (
+                <option key={parent.id} value={parent.id}>
+                  {parent.name}{children.length > 0 ? ' (incl. subcategories)' : ''}
+                </option>
+              );
+              if (children.length === 0) return parentOption;
+              return (
+                <optgroup key={parent.id} label={parent.name}>
+                  {parentOption}
+                  {children.map(child => (
+                    <option key={child.id} value={child.id}>{parent.name} › {child.name}</option>
+                  ))}
+                </optgroup>
+              );
+            })}
+          </select>
+          <select
+            className={selectCls}
+            value={effectiveBranchView}
+            onChange={e => { setBranchView(e.target.value); setPage(1); }}
+            aria-label="Stock units at branch"
+            title="Whose stock units to show"
+          >
+            {!isBranchScoped && <option value={ALL}>All branches (total units)</option>}
+            {branches.map(branch => (
+              <option key={branch.id} value={branch.id}>
+                {branch.id === ownBranchId
+                  ? `My branch — ${branch.name}`
+                  : `${branch.name}${branch.type === 'head_office' ? ' (HQ)' : ''}${isBranchScoped ? ' (other branch)' : ''}`}
+              </option>
+            ))}
           </select>
           <select className={selectCls} value={statusFilter} onChange={e => { setStatusFilter(e.target.value); setPage(1); }}>
             <option value="All">All Status</option>
@@ -269,6 +390,17 @@ export function ProductsScreen() {
           )}
         </div>
 
+        {viewingBranch && (
+          <div className="px-4 py-2 text-[12px] text-subtle border-b border-[var(--border)]">
+            {viewingOtherBranch ? (
+              <>Viewing <strong className="text-muted">{viewingBranch.name}</strong>&apos;s stock units, read-only.
+              Use <strong className="text-muted">Request</strong> on a product to ask them to send units to your branch.</>
+            ) : (
+              <>Stock units at <strong className="text-muted">{viewingBranch.name}</strong>
+              {viewingBranch.id === ownBranchId ? ' (your branch)' : ''}, per size where relevant.</>
+            )}
+          </div>
+        )}
         <div className="overflow-x-auto">
           {isLoading ? (
             <div className="p-4">
@@ -278,7 +410,7 @@ export function ProductsScreen() {
             <table className="w-full border-collapse">
               <thead>
                 <tr>
-                  {['Product', 'Category', 'Price', 'Total Stock', 'Status', ''].map(h => (
+                  {['Product', 'Category', 'Price', effectiveBranchView === ALL ? 'Total Stock' : `Units at ${viewingBranch?.name ?? 'branch'}`, 'Status', ''].map(h => (
                     <th key={h} className="px-3.5 py-2.5 text-left text-[10px] font-bold uppercase tracking-widest text-subtle border-b border-[var(--border)] bg-[var(--surface-2)] whitespace-nowrap">
                       {h}
                     </th>
@@ -296,16 +428,32 @@ export function ProductsScreen() {
                         <div>
                           <div className="font-semibold text-[var(--text)] text-[13px]">{p.name}</div>
                           <div className="text-[10px] text-subtle mt-px">{p.sku || 'No SKU'}</div>
+                          {sizeChips(p)}
+                          {stoneChips(p)}
                         </div>
                       </div>
                     </td>
                     <td className="px-3.5 py-3 border-b border-[var(--border)]">
-                      <span className="text-xs text-muted">{getProductCategoryName(p) || '-'}</span>
+                      <span className="text-xs text-muted">{categoryPathLabel(categories, getProductCategoryId(p)) || getProductCategoryName(p) || '-'}</span>
                     </td>
                     <td className="px-3.5 py-3 border-b border-[var(--border)] font-bold tabular-nums text-[var(--text)]">{formatMoney(p.price)}</td>
-                    <td className={`px-3.5 py-3 border-b border-[var(--border)] font-bold tabular-nums ${p.stock === 0 ? 'text-[var(--danger)]' : p.stock < (p.lowStockThreshold || 10) ? 'text-[var(--warning)]' : 'text-[var(--text)]'}`}>{p.stock}</td>
-                    <td className="px-3.5 py-3 border-b border-[var(--border)]">{statusBadge(getProductStatus(p), p.stock)}</td>
+                    <td className={`px-3.5 py-3 border-b border-[var(--border)] font-bold tabular-nums ${unitsOf(p) === 0 ? 'text-[var(--danger)]' : unitsOf(p) < (p.minQuantity || p.lowStockThreshold || 10) ? 'text-[var(--warning)]' : 'text-[var(--text)]'}`}>
+                      {unitsOf(p)}
+                      {effectiveBranchView !== ALL && (
+                        <span className="block text-[10px] font-semibold text-subtle">of {totalStockOf(p)} total</span>
+                      )}
+                    </td>
+                    <td className="px-3.5 py-3 border-b border-[var(--border)]">{statusBadge(statusOf(p), unitsOf(p))}</td>
                     <td className="px-3.5 py-3 border-b border-[var(--border)]" onClick={e => e.stopPropagation()}>
+                      {viewingOtherBranch && canRequest && (
+                        <button
+                          onClick={() => setRequestProduct(p)}
+                          className="h-7 px-2.5 rounded-md bg-[var(--primary)] text-white text-[11px] font-semibold hover:bg-[var(--primary-hover)] transition-all"
+                          title={`Request ${p.name} from ${viewingBranch?.name ?? 'this branch'}`}
+                        >
+                          Request
+                        </button>
+                      )}
                       {canManage && (
                         <div className="flex gap-1">
                           <button onClick={() => openEditModal(p)} className="w-7 h-7 flex items-center justify-center rounded-md bg-[var(--surface-2)] border border-[var(--border-strong)] text-muted hover:text-[var(--text)] transition-all"><IconEdit size={11} /></button>
@@ -334,6 +482,7 @@ export function ProductsScreen() {
         onClose={() => setIsAddModalOpen(false)}
         canViewCost={canViewCost}
         onAdd={handleAddProduct}
+        onOpenCategories={onOpenCategories}
       />
 
       <EditProductModal
@@ -352,6 +501,8 @@ export function ProductsScreen() {
         onClose={closeViewPanel}
         product={selectedProduct}
         canViewCost={canViewCost}
+        canManage={canManage}
+        stockScopeLabel={effectiveBranchView !== ALL ? viewingBranch?.name ?? null : null}
         onEdit={openEditModal}
         onDelete={openDeleteConfirm}
       />
@@ -365,6 +516,16 @@ export function ProductsScreen() {
         product={selectedProduct}
         onConfirm={handleDeleteProduct}
       />
+
+      {requestProduct && viewingBranch && (
+        <RequestTransferModal
+          branches={branches}
+          ownBranchId={ownBranchId}
+          presetFromBranchId={viewingBranch.id}
+          presetProduct={requestProduct}
+          onClose={() => setRequestProduct(null)}
+        />
+      )}
     </div>
   );
 }
