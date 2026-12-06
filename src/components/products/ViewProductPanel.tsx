@@ -1,8 +1,12 @@
 'use client';
+import { useState } from 'react';
 import { SidePanel } from '@/components/ui/SidePanel';
 import { SectionBar } from '@/components/shared/SectionBar';
+import toast from 'react-hot-toast';
 import { Barcode } from '@/components/ui/Barcode';
-import { Product, getProductCategoryName } from '@/lib/api/products';
+import { printBarcodeLabel } from '@/lib/utils/barcodeLabel';
+import { Product, getProductCategoryName, getProductCategoryId, categoryPathLabel, enabledStones } from '@/lib/api/products';
+import { useCategories } from '@/lib/hooks';
 
 interface ViewProductPanelProps {
   isOpen: boolean;
@@ -10,11 +14,31 @@ interface ViewProductPanelProps {
   product: Product | null;
   /** Whether the user may view cost, overhead, operating cost and profit. */
   canViewCost?: boolean;
+  /**
+   * Whether Edit/Delete show. Defaults to read-only: a branch login
+   * viewing its own or another branch's units must not be offered edits
+   * the server would reject (`products:manage`).
+   */
+  canManage?: boolean;
+  /**
+   * Branch whose units `stock`/`sizeStocks` show, when the list was
+   * branch-scoped; null/undefined = company-wide figures.
+   */
+  stockScopeLabel?: string | null;
   onEdit: (product: Product) => void;
   onDelete: (product: Product) => void;
 }
 
-export function ViewProductPanel({ isOpen, onClose, product, canViewCost = true, onEdit, onDelete }: ViewProductPanelProps) {
+export function ViewProductPanel({ isOpen, onClose, product, canViewCost = true, canManage = false, stockScopeLabel, onEdit, onDelete }: ViewProductPanelProps) {
+  const { data: categories = [] } = useCategories();
+  const totalStock = product ? (product.totalStock ?? product.stock ?? 0) : 0;
+  const isSized = Array.isArray(product?.sizeStocks) && product.sizeStocks.length > 0;
+  const [labelPick, setLabelPick] = useState<{ productId: string; size: string } | null>(null);
+  const labelSizes = product?.sizeStocks ?? [];
+  const labelSize = (labelPick && labelPick.productId === product?.id &&
+    labelSizes.some(e => e.size === labelPick.size))
+    ? labelPick.size
+    : ((labelSizes.find(e => e.quantity > 0) ?? labelSizes[0])?.size ?? '');
   const margin = (p: Product) => {
     const finalPrice = p.price;
     const cost = p.costPrice || 0;
@@ -24,8 +48,11 @@ export function ViewProductPanel({ isOpen, onClose, product, canViewCost = true,
 
   const getStatus = (p: Product): string => {
     if (!p.isActive) return 'inactive';
-    if (p.stock === 0) return 'out';
-    if (p.stock < (p.lowStockThreshold || 10)) return 'low';
+    // Branch-scoped view: status is about that branch's shelf, not the
+    // company total.
+    const total = stockScopeLabel ? p.stock ?? 0 : p.totalStock ?? p.stock ?? 0;
+    if (total === 0) return 'out';
+    if (total < (p.lowStockThreshold || 10)) return 'low';
     return 'active';
   };
 
@@ -40,12 +67,26 @@ export function ViewProductPanel({ isOpen, onClose, product, canViewCost = true,
     onClose();
   };
 
+  const handlePrintLabel = () => {
+    if (!product?.barcode) return;
+    const printed = printBarcodeLabel({
+      name: product.name,
+      price: product.price,
+      barcode: product.barcode,
+      size: isSized ? (labelSize || undefined) : (product.size || undefined),
+      sex: product.sex || '',
+    });
+    if (!printed) {
+      toast.error('Pop-up blocked — allow pop-ups to print the barcode label');
+    }
+  };
+
   return (
     <SidePanel
       isOpen={isOpen}
       onClose={handleClose}
       title="Product Details"
-      footer={
+      footer={canManage ? (
         <>
           <button 
             onClick={() => product && onDelete(product)} 
@@ -60,7 +101,7 @@ export function ViewProductPanel({ isOpen, onClose, product, canViewCost = true,
             Edit Product
           </button>
         </>
-      }
+      ) : undefined}
     >
       {product && (
         <div className="space-y-5">
@@ -85,18 +126,47 @@ export function ViewProductPanel({ isOpen, onClose, product, canViewCost = true,
             <div className="col-span-2 bg-[var(--surface-2)] border border-[var(--border)] rounded-lg p-3">
               <div className="form-label">Barcode</div>
               {product.barcode ? (
-                <div className="flex items-center gap-3">
-                  <Barcode value={product.barcode} height={34} width={1.5} displayValue />
+                <div className="flex items-center gap-3 flex-wrap">
+                  <span className="bg-white rounded-md inline-flex">
+                    <Barcode value={product.barcode} height={34} width={1.5} displayValue />
+                  </span>
                   <span className="text-[11px] text-muted font-mono">{product.barcode}</span>
+                  {isSized && (
+                    <select
+                      value={labelSize}
+                      onChange={e => product && setLabelPick({ productId: product.id, size: e.target.value })}
+                      aria-label="Size for printed label"
+                      className="h-8 px-2 bg-[var(--surface-2)] border border-[var(--border-strong)] text-muted rounded-lg text-[12px] font-semibold outline-none cursor-pointer"
+                    >
+                      {(product.sizeStocks ?? []).map(entry => (
+                        <option key={entry.size} value={entry.size}>
+                          {product.sex ? `${product.sex === 'female' ? 'Female' : 'Male'} ` : ''}Size {entry.size}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handlePrintLabel}
+                    className="h-8 px-3 bg-[var(--surface-2)] border border-[var(--border-strong)] text-muted hover:text-[var(--text)] rounded-lg text-[12px] font-semibold transition-all"
+                  >
+                    Print label
+                  </button>
                 </div>
               ) : (
-                <div className="text-[13px] text-[var(--text)] font-medium">-</div>
+                <div className="text-[13px] text-[var(--text)] font-medium">No barcode — edit the product to generate one</div>
               )}
             </div>
           </div>
 
           <div className="grid grid-cols-3 gap-3">
-            {product.size ? (
+            {product.sex ? (
+              <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-lg p-3">
+                <div className="form-label">Sex</div>
+                <div className="text-[13px] text-[var(--text)] font-medium capitalize">{product.sex}</div>
+              </div>
+            ) : null}
+            {product.size && !isSized ? (
               <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-lg p-3">
                 <div className="form-label">Size</div>
                 <div className="text-[13px] text-[var(--text)] font-medium">{product.size}</div>
@@ -110,9 +180,46 @@ export function ViewProductPanel({ isOpen, onClose, product, canViewCost = true,
             ) : null}
           </div>
 
+          {Array.isArray(product.sizeStocks) && product.sizeStocks.length > 0 && (
+            <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-lg p-3">
+              <div className="form-label">Size Quantities{stockScopeLabel ? ` at ${stockScopeLabel}` : ' (all locations)'}</div>
+              <div className="flex flex-wrap gap-2 mt-2">
+                {product.sizeStocks.map((entry) => (
+                  <span key={entry.size} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[var(--surface)] border border-[var(--border-strong)] text-[12px] text-[var(--text)]">
+                    <span className="font-semibold">Size {entry.size}</span>
+                    <span className="text-subtle">×</span>
+                    <span className="tabular-nums font-semibold">{entry.quantity}</span>
+                  </span>
+                ))}
+              </div>
+              <div className="mt-2 text-[11px] text-subtle">
+                {product.sex ? `${product.sex === 'female' ? 'Female' : 'Male'} sizes · ` : ''}
+                {stockScopeLabel
+                  ? <>Units at {stockScopeLabel}: {product.stock ?? 0} · Total across all locations: {totalStock}</>
+                  : <>Total stock across all locations: {totalStock}</>}
+              </div>
+            </div>
+          )}
+
+          {enabledStones(product.stones).length > 0 && (
+            <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-lg p-3">
+              <div className="form-label">Stones</div>
+              <div className="space-y-1.5 mt-2">
+                {enabledStones(product.stones).map(stone => (
+                  <div key={stone.key} className="flex items-center gap-2 flex-wrap">
+                    <span className="inline-flex items-center px-2.5 py-1 rounded-md bg-[var(--surface)] border border-[var(--border-strong)] text-[12px] text-[var(--text)]">
+                      <span className="font-semibold">{stone.label}: {stone.typeLabel}</span>
+                    </span>
+                    {stone.details && <span className="text-[12px] text-muted">{stone.details}</span>}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-lg p-3">
             <div className="form-label">Category</div>
-            <div className="text-[13px] text-[var(--text)] font-medium">{getProductCategoryName(product) || '-'}</div>
+            <div className="text-[13px] text-[var(--text)] font-medium">{categoryPathLabel(categories, getProductCategoryId(product)) || getProductCategoryName(product) || '-'}</div>
           </div>
 
           {product.description ? (
@@ -151,15 +258,15 @@ export function ViewProductPanel({ isOpen, onClose, product, canViewCost = true,
           <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-lg p-4">
             <div className="flex items-center justify-between">
               <div>
-                <div className="form-label">Stock</div>
-                <div className={`text-[24px] font-extrabold tabular-nums ${product.stock === 0 ? 'text-[var(--danger)]' : product.stock < (product.lowStockThreshold || 10) ? 'text-[var(--warning)]' : 'text-[var(--text)]'}`}>
-                  {product.stock}
+                <div className="form-label">Total Stock (all locations)</div>
+                <div className={`text-[24px] font-extrabold tabular-nums ${totalStock === 0 ? 'text-[var(--danger)]' : totalStock < (product.lowStockThreshold || 10) ? 'text-[var(--warning)]' : 'text-[var(--text)]'}`}>
+                  {totalStock}
                 </div>
               </div>
               <div className="text-right">
                 <div className="form-label">Status</div>
-                <div className={`text-[14px] font-semibold ${product.stock === 0 ? 'text-[var(--danger)]' : product.stock < (product.lowStockThreshold || 10) ? 'text-[var(--warning)]' : 'text-[var(--success)]'}`}>
-                  {product.stock === 0 ? 'Out of Stock' : product.stock < (product.lowStockThreshold || 10) ? 'Low Stock' : 'In Stock'}
+                <div className={`text-[14px] font-semibold ${totalStock === 0 ? 'text-[var(--danger)]' : totalStock < (product.lowStockThreshold || 10) ? 'text-[var(--warning)]' : 'text-[var(--success)]'}`}>
+                  {totalStock === 0 ? 'Out of Stock' : totalStock < (product.lowStockThreshold || 10) ? 'Low Stock' : 'In Stock'}
                 </div>
               </div>
             </div>

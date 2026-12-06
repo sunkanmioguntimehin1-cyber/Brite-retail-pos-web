@@ -1,5 +1,5 @@
 "use client";
-import { useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { PaymentMethodSettings } from "@/components/settings/PaymentMethodSettings";
 import {
   useOrders, useProducts, useCustomers, useStore, useUpdateStore,
@@ -34,6 +34,21 @@ export function ReportsScreen() {
   const { data: products = [] } = useProducts({ limit: 1000 });
   const { data: customers = [] } = useCustomers({ limit: 1000 });
   const [openReport, setOpenReport] = useState<string | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+
+  // The open report expands in place under its card's row. If that puts it
+  // mostly below the fold, scroll it into view so the click visibly does
+  // something; if it is already on screen, leave the scroll position alone.
+  useEffect(() => {
+    if (!openReport) return;
+    const raf = requestAnimationFrame(() => {
+      const panel = panelRef.current;
+      if (panel && panel.getBoundingClientRect().top > window.innerHeight - 180) {
+        panel.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [openReport]);
 
   const completed = useMemo(() => orders.filter((o) => o.status === "completed"), [orders]);
   const rangeLabel = useMemo(() => {
@@ -58,19 +73,29 @@ export function ReportsScreen() {
       .slice(0, 14)
       .map(([day, v]) => [day, v.count, v.revenue.toFixed(2), (v.count ? v.revenue / v.count : 0).toFixed(2)]);
 
-    const byProduct = new Map<string, { qty: number; revenue: number }>();
+    // Grouped by product + size: a sized product's sizes sell at
+    // different rates, and folding them together hides which size moves.
+    // Unsized items keep one row with a blank size.
+    const byProduct = new Map<
+      string,
+      { name: string; size: string; qty: number; revenue: number }
+    >();
     completed.forEach((o) =>
       o.items?.forEach((item) => {
-        const entry = byProduct.get(item.productName) ?? { qty: 0, revenue: 0 };
+        const size = item.size
+          ? `${item.sex ? `${item.sex[0].toUpperCase()}${item.sex.slice(1)} · ` : ""}Size ${item.size}`
+          : "";
+        const key = `${item.productId || item.productName}::${item.size ?? ""}`;
+        const entry = byProduct.get(key) ?? { name: item.productName, size, qty: 0, revenue: 0 };
         entry.qty += item.quantity;
         entry.revenue += item.totalPrice;
-        byProduct.set(item.productName, entry);
+        byProduct.set(key, entry);
       }),
     );
-    const productRows = [...byProduct.entries()]
-      .sort((a, b) => b[1].revenue - a[1].revenue)
+    const productRows = [...byProduct.values()]
+      .sort((a, b) => b.revenue - a.revenue)
       .slice(0, 20)
-      .map(([name, v]) => [name, v.qty, v.revenue.toFixed(2)]);
+      .map((v) => [v.name, v.size || "—", v.qty, v.revenue.toFixed(2)]);
 
     const byStaff = new Map<string, { count: number; revenue: number }>();
     completed.forEach((o) => {
@@ -84,16 +109,42 @@ export function ReportsScreen() {
       .sort((a, b) => b[1].revenue - a[1].revenue)
       .map(([name, v]) => [name, v.count, v.revenue.toFixed(2), (v.count ? v.revenue / v.count : 0).toFixed(2)]);
 
-    const inventoryRows = [...products]
-      .sort((a, b) => b.stock * b.price - a.stock * a.price)
+    // Sized products are split into one row per size (quantities are the
+    // company-wide per-size totals on this unscoped fetch), so the
+    // valuation still sums to the product total while showing where the
+    // value sits. Unsized products keep a single row.
+    const inventoryRows = products
+      .flatMap((p) =>
+        p.sizeStocks?.length
+          ? p.sizeStocks.map((entry) => ({
+              name: p.name,
+              sku: p.sku ?? "",
+              size: `${p.sex ? `${p.sex[0].toUpperCase()}${p.sex.slice(1)} · ` : ""}Size ${entry.size}`,
+              qty: entry.quantity || 0,
+              price: p.price,
+              costPrice: p.costPrice ?? 0,
+            }))
+          : [
+              {
+                name: p.name,
+                sku: p.sku ?? "",
+                size: "—",
+                qty: p.stock,
+                price: p.price,
+                costPrice: p.costPrice ?? 0,
+              },
+            ],
+      )
+      .sort((a, b) => b.qty * b.price - a.qty * a.price)
       .slice(0, 50)
-      .map((p) => [
-        p.name,
-        p.sku ?? "",
-        p.stock,
-        p.price.toFixed(2),
-        (p.stock * p.price).toFixed(2),
-        ...(canViewCost ? [((p.costPrice ?? 0) * p.stock).toFixed(2)] : []),
+      .map((row) => [
+        row.name,
+        row.sku,
+        row.size,
+        row.qty,
+        row.price.toFixed(2),
+        (row.qty * row.price).toFixed(2),
+        ...(canViewCost ? [(row.costPrice * row.qty).toFixed(2)] : []),
       ]);
 
     const customerRows = [...customers]
@@ -113,9 +164,9 @@ export function ReportsScreen() {
       {
         id: "products",
         name: "Product Performance",
-        desc: "Top sellers by revenue from completed orders",
+        desc: "Top sellers by revenue from completed orders, grouped by product and size",
         icon: "📦",
-        headers: ["Product", "Units sold", "Revenue (NGN)"],
+        headers: ["Product", "Size", "Units sold", "Revenue (NGN)"],
         rows: productRows,
       },
       {
@@ -130,10 +181,10 @@ export function ReportsScreen() {
         id: "inventory",
         name: "Inventory Valuation",
         desc: canViewCost
-          ? "Stock value at retail and at cost, highest first"
-          : "Stock value at retail price, highest first",
+          ? "Stock value at retail and at cost, highest first; sized products split by size"
+          : "Stock value at retail price, highest first; sized products split by size",
         icon: "🏪",
-        headers: ["Product", "SKU", "On hand", "Price (NGN)", "Retail value (NGN)", ...(canViewCost ? ["Cost value (NGN)"] : [])],
+        headers: ["Product", "SKU", "Size", "On hand", "Price (NGN)", "Retail value (NGN)", ...(canViewCost ? ["Cost value (NGN)"] : [])],
         rows: inventoryRows,
       },
       {
@@ -157,93 +208,121 @@ export function ReportsScreen() {
     ];
   }, [completed, products, customers, canViewCost]);
 
-  const active = reports.find((r) => r.id === openReport);
-
   return (
     <div className="flex flex-col gap-4">
       <SectionBar title="Reports" />
       <p className="text-[12px] text-subtle">
         {ordersLoading ? "Loading orders…" : rangeLabel}. Product and customer figures use the
-        current catalogue and customer list (up to 1,000 rows each).
+        current catalogue and customer list (up to 1,000 rows each). Select a report card to
+        open it; select it again to close it.
       </p>
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
-        {reports.map((r) => (
-          <div
-            key={r.id}
-            className="card flex flex-col p-5"
-          >
-            <div className="mb-3 text-[32px]">{r.icon}</div>
-            <div className="mb-1.5 text-[13px] font-bold text-[var(--text)]">{r.name}</div>
-            <div className="mb-3.5 flex-1 text-[11px] leading-relaxed text-muted">{r.desc}</div>
-            {r.unavailable ? (
-              <>
-                <button
-                  disabled
-                  title={r.unavailable}
-                  className="btn btn-secondary btn-sm cursor-not-allowed self-start opacity-50"
+      {/* grid-flow-dense lets the full-width open panel sit directly under the
+          clicked card's row while the remaining cards fill that row. */}
+      <div className="grid grid-flow-dense grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
+        {reports.map((r) => {
+          const isOpen = openReport === r.id;
+          return (
+            <Fragment key={r.id}>
+              {/* The whole card is the button: native <button> gives focus,
+                  Enter/Space activation and aria-expanded for free. */}
+              <button
+                type="button"
+                onClick={() => setOpenReport((prev) => (prev === r.id ? null : r.id))}
+                aria-expanded={isOpen}
+                aria-controls={`report-panel-${r.id}`}
+                className={`card card-interactive flex cursor-pointer flex-col p-5 text-left ${
+                  isOpen
+                    ? "border-[var(--primary)] bg-[var(--primary-soft)] shadow-[var(--ring)]"
+                    : ""
+                }`}
+              >
+                <span className="mb-3 block text-[32px]" aria-hidden="true">{r.icon}</span>
+                <span className="mb-1.5 block text-[13px] font-bold text-[var(--text)]">{r.name}</span>
+                <span className="mb-3.5 block flex-1 text-[11px] leading-relaxed text-muted">{r.desc}</span>
+                <span
+                  className={`btn btn-sm self-start ${isOpen ? "btn-primary" : "btn-secondary"}`}
+                  aria-hidden="true"
                 >
-                  Not available yet
-                </button>
-                <p className="mt-2 text-[11px] text-subtle">{r.unavailable}</p>
-              </>
-            ) : (
-              <button
-                onClick={() => setOpenReport(openReport === r.id ? null : r.id)}
-                className="btn btn-secondary btn-sm self-start"
-              >
-                {openReport === r.id ? "Hide report" : "Generate Report →"}
+                  {r.unavailable
+                    ? isOpen
+                      ? "Hide explanation ↑"
+                      : "Not available yet — why?"
+                    : isOpen
+                      ? "Hide report ↑"
+                      : "Generate Report →"}
+                </span>
               </button>
-            )}
-          </div>
-        ))}
-      </div>
 
-      {active && !active.unavailable && (
-        <div className="card overflow-hidden">
-          <SectionBar
-            title={active.name}
-            className="rounded-none"
-            action={
-              <button
-                onClick={() => downloadCsv(datedCsvName(`report-${active.id}`), active.headers, active.rows)}
-                disabled={active.rows.length === 0}
-                className="btn btn-secondary btn-sm disabled:opacity-40"
-              >
-                Download CSV
-              </button>
-            }
-          />
-          <p className="px-4 pt-3 text-[11px] text-subtle">{rangeLabel}</p>
-          {active.rows.length === 0 ? (
-            <p className="p-4 text-[13px] text-muted">No data for this report yet.</p>
-          ) : (
-            <div className="scroll-area overflow-x-auto p-2">
-              <table className="table">
-                <thead>
-                  <tr>
-                    {active.headers.map((h, i) => (
-                      <th key={h} className={i > 0 ? "text-right" : undefined}>{h}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {active.rows.map((row, i) => (
-                    <tr key={i}>
-                      {row.map((cell, j) => (
-                        <td key={j} className={j > 0 ? "text-right tabular-nums" : "font-medium"}>
-                          {typeof cell === "string" && /^\d+\.\d{2}$/.test(cell)
-                            ? formatMoney(Number(cell))
-                            : String(cell ?? "")}
-                        </td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      )}
+              {isOpen && (
+                <div
+                  ref={panelRef}
+                  id={`report-panel-${r.id}`}
+                  role="region"
+                  aria-label={r.name}
+                  className="card animate-fade-up col-span-full scroll-mt-4 overflow-hidden"
+                >
+                  {r.unavailable ? (
+                    <>
+                      <SectionBar title={r.name} className="rounded-none" />
+                      <p className="p-4 text-[13px] leading-relaxed text-muted">{r.unavailable}</p>
+                    </>
+                  ) : (
+                    <>
+                      <SectionBar
+                        title={r.name}
+                        className="rounded-none"
+                        action={
+                          <button
+                            type="button"
+                            onClick={() => downloadCsv(datedCsvName(`report-${r.id}`), r.headers, r.rows)}
+                            disabled={r.rows.length === 0}
+                            title={r.rows.length === 0 ? "Nothing to download yet" : undefined}
+                            className="btn btn-secondary btn-sm disabled:opacity-40"
+                          >
+                            Download CSV
+                          </button>
+                        }
+                      />
+                      <p className="px-4 pt-3 text-[11px] text-subtle">{rangeLabel}</p>
+                      {r.rows.length === 0 ? (
+                        <p className="p-4 text-[13px] text-muted">
+                          No data for this report yet — there is nothing to show or download
+                          until matching records exist.
+                        </p>
+                      ) : (
+                        <div className="scroll-area overflow-x-auto p-2">
+                          <table className="table">
+                            <thead>
+                              <tr>
+                                {r.headers.map((h, i) => (
+                                  <th key={h} className={i > 0 ? "text-right" : undefined}>{h}</th>
+                                ))}
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {r.rows.map((row, i) => (
+                                <tr key={i}>
+                                  {row.map((cell, j) => (
+                                    <td key={j} className={j > 0 ? "text-right tabular-nums" : "font-medium"}>
+                                      {typeof cell === "string" && /^\d+\.\d{2}$/.test(cell)
+                                        ? formatMoney(Number(cell))
+                                        : String(cell ?? "")}
+                                    </td>
+                                  ))}
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+            </Fragment>
+          );
+        })}
+      </div>
     </div>
   );
 }
@@ -409,6 +488,13 @@ function SecuritySettings() {
       </div>
 
       <SectionBar title="POS Passcode" className="mb-4" />
+      {user?.role === 'branch' ? (
+        <div className={hintCls} style={hintStyle}>
+          Branch logins have no POS passcode. Only staff assigned to this branch
+          can sell, using their own passcode at the till.
+        </div>
+      ) : (
+      <>
       <div className="grid grid-cols-1 gap-3.5 mb-5 max-w-sm">
         {hasPin && (
           <div>
@@ -460,6 +546,9 @@ function SecuritySettings() {
       <div className={hintCls} style={hintStyle}>
         This passcode is personal to you and required to complete a sale at the
         POS. Choose 4 to 6 digits you will remember.
+        {hasPin
+          ? " Changing it here needs your current passcode — if you have forgotten it, ask someone who manages staff to reset it for you from Staff management (Reset passcode)."
+          : " You have not set one yet, so you cannot complete a sale until you create it here or someone who manages staff sets one for you from Staff management."}
       </div>
       {pinError && (
         <div className="text-[12px] text-[var(--danger)] font-medium mb-4">{pinError}</div>
@@ -474,6 +563,8 @@ function SecuritySettings() {
           {setMyPin.isPending ? "Saving..." : hasPin ? "Update Passcode" : "Create Passcode"}
         </button>
       </div>
+      </>
+      )}
     </>
   );
 }
@@ -672,7 +763,8 @@ export function SettingsScreen() {
               className="text-xs mb-5"
               style={{ color: "var(--text-muted)" }}
             >
-              Configure tax rates and calculations
+              Set the tax rate and whether your selling prices already
+              include tax. The receipt always shows the tax amount.
             </div>
             <SectionBar title="Tax" className="mb-4" />
             <div className="grid grid-cols-2 gap-3.5 mb-5">
@@ -681,7 +773,7 @@ export function SettingsScreen() {
                   className={formLabelCls}
                   style={{ color: "var(--text-subtle)" }}
                 >
-                  Default Tax Rate (%)
+                  Tax Rate (%)
                 </label>
                 <input
                   type="number"
@@ -714,7 +806,7 @@ export function SettingsScreen() {
                   className={formLabelCls}
                   style={{ color: "var(--text-subtle)" }}
                 >
-                  Tax Included in Price
+                  Selling Prices Include Tax
                 </label>
                 <select
                   value={taxIncludedInPrice ? 'Yes' : 'No'}
@@ -722,10 +814,18 @@ export function SettingsScreen() {
                   className={inputCls}
                   style={selectStyle}
                 >
-                  <option value="Yes">Yes</option>
-                  <option value="No">No</option>
+                  <option value="Yes">Yes — tax is already in the selling price</option>
+                  <option value="No">No — tax is added at the POS when switched on</option>
                 </select>
               </div>
+            </div>
+            <div
+              className="text-xs mb-5 leading-relaxed"
+              style={{ color: "var(--text-muted)" }}
+            >
+              {taxIncludedInPrice
+                ? "Customers pay the selling price — tax is never added on top. The tax portion inside the price is worked out for you and shown on the receipt as “Tax (rate% included)”, and the POS tax toggle is disabled."
+                : "Selling prices exclude tax. The POS tax toggle starts off, so a normal sale charges no tax; switching it on (manager permission: pos:discount) adds tax on top at the rate above, and the receipt shows the amount."}
             </div>
             <div
               className="pt-4 border-t flex justify-end"

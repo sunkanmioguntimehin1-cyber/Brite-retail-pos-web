@@ -1,143 +1,161 @@
 'use client';
-import { useState, useMemo, useRef } from 'react';
+import { useState, useMemo } from 'react';
 import {
-  IconStore, IconSearch, IconPlus, IconTrash, IconRefresh,
-  IconArrowDown, IconAlertTriangle,
+  IconSearch, IconPlus, IconRefresh, IconArrowDown, IconAlertTriangle,
 } from '@/components/ui/Icons';
-import { Modal } from '@/components/ui/Modal';
 import {
-  useBranches, useProducts, useTransfers, useCreateTransfer, useCreateBranch, useActiveBranch,
+  useBranches, useTransfers, useCreateBranch, useActiveBranch,
+  useTransferRequests, useApproveTransferRequest, useRejectTransferRequest,
+  useCancelTransferRequest, type TransferRequest,
   getTransferFromName, getTransferToName, getTransferStaffName,
 } from '@/lib/hooks';
+import toast from 'react-hot-toast';
+import { getTransferRef, type TransferStatus } from '@/lib/api/transfers';
 import { AddBranchModal } from '@/components/branches/AddBranchModal';
 import { BranchFormData } from '@/components/branches/types';
+import { NewTransferModal } from './NewTransferModal';
+import { RequestTransferModal } from './RequestTransferModal';
 import { useCan } from '@/lib/auth/can';
-import { SectionBar, formLabelCls } from '@/components/shared/SectionBar';
+import { SectionBar } from '@/components/shared/SectionBar';
 
-interface DraftLine {
-  productId: string;
-  quantity: number;
-}
+const field =
+  'h-9 px-3 bg-[var(--surface-2)] border border-[var(--border-strong)] rounded-lg text-[var(--text)] text-[13px] outline-none focus:border-[var(--primary)] focus:shadow-[var(--ring)] transition-all';
 
-const field = "w-full h-9 px-3 bg-[var(--surface-2)] border border-[var(--border-strong)] rounded-lg text-[var(--text)] text-[13px] outline-none focus:border-[var(--primary)] focus:shadow-[var(--ring)] transition-all";
-const label = formLabelCls;
-
-const fmtDate = (iso: string) =>
-  new Date(iso).toLocaleString(undefined, {
-    month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+const fmtDate = (iso: string) => {
+  const date = new Date(iso);
+  return date.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    // Transfers are an audit trail — a bare "Dec 5" is ambiguous a year on.
+    ...(date.getFullYear() !== new Date().getFullYear() ? { year: 'numeric' } : {}),
+    hour: '2-digit',
+    minute: '2-digit',
   });
+};
 
-function newIdempotencyKey(): string {
-  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) {
-    return crypto.randomUUID();
-  }
-  return `transfer-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
-}
+/** "Female · Size 42" for a sized transfer item, '' when unsized. */
+const itemSizeLabel = (item: { size?: string; sex?: string }): string =>
+  item.size
+    ? `${item.sex ? `${item.sex[0].toUpperCase()}${item.sex.slice(1)} · ` : ''}Size ${item.size}`
+    : '';
+
+const STATUS_HINTS: Record<TransferStatus, string> = {
+  completed: 'Stock moved and logged at both locations',
+  pending: 'Recorded but not confirmed complete — stock may already have moved; check both locations',
+  failed: 'Failed and could not be fully rolled back — check stock at both locations',
+  cancelled: 'Cancelled — no stock moved',
+};
+
+/** Populated ref helpers for transfer requests (same shapes as transfers). */
+const refName = (value: unknown): string | undefined =>
+  value && typeof value === 'object' ? (value as { name?: string }).name : undefined;
+const refId = (value: unknown): string | undefined =>
+  value && typeof value === 'object'
+    ? (value as { id?: string; _id?: string }).id ?? (value as { _id?: string })._id
+    : typeof value === 'string'
+      ? value
+      : undefined;
+
+const REQUEST_STATUS_BADGE: Record<TransferRequest['status'], string> = {
+  pending: 'badge-warning',
+  approved: 'badge-success',
+  rejected: 'badge-danger',
+  cancelled: 'badge-danger',
+};
 
 export function TransfersScreen() {
-  const { data: branches = [] } = useBranches();
+  const { data: branches = [], isLoading: branchesLoading } = useBranches();
   const { activeBranch } = useActiveBranch();
-  const { data: transfers = [], isLoading, refetch, isFetching } = useTransfers();
-  const createTransfer = useCreateTransfer();
-  const { has } = useCan();
+  const [statusFilter, setStatusFilter] = useState<'all' | TransferStatus>('all');
+  const {
+    data,
+    isLoading,
+    isError,
+    refetch,
+    isFetching,
+  } = useTransfers(statusFilter === 'all' ? undefined : { status: statusFilter });
+  const transfers = data?.transfers ?? [];
+  const totalTransfers = data?.total ?? transfers.length;
+  const { has, user, isSuperAdmin } = useCan();
   const canTransfer = has('stock:transfer');
+  const canRequest = has('transfers:request');
   const canMakeBranch = has('branches:manage');
+  // Branch-scoped callers (branch login / cashier) only ever receive
+  // their own branch's transfers and requests — the server scopes both
+  // lists; this only drives the wording and which buttons make sense.
+  const isBranchScoped = !has('pos:any-branch');
+  const ownBranchId = isBranchScoped ? user?.branchId ?? null : null;
+  const ownBranchName = branches.find((b) => b.id === ownBranchId)?.name;
+
+  const { data: requestData, isLoading: requestsLoading } = useTransferRequests();
+  const transferRequests = requestData?.requests ?? [];
+  const approveRequest = useApproveTransferRequest();
+  const rejectRequest = useRejectTransferRequest();
+  const cancelRequest = useCancelTransferRequest();
+  const [isRequestModalOpen, setIsRequestModalOpen] = useState(false);
+  const [rejectingId, setRejectingId] = useState<string | null>(null);
+  const [rejectReason, setRejectReason] = useState('');
+
+  /** Mirrors the server: stock:transfer + source-branch/any-branch, never own request. */
+  const canDecide = (request: TransferRequest) => {
+    if (!canTransfer || request.status !== 'pending') return false;
+    if (isBranchScoped && refId(request.fromBranchId) !== ownBranchId) return false;
+    if (!isSuperAdmin && refId(request.requestedBy) === user?.id) return false;
+    return true;
+  };
+
+  const handleApprove = async (request: TransferRequest) => {
+    try {
+      await approveRequest.mutateAsync(request.id);
+    } catch (err) {
+      const message = (err as { response?: { data?: { error?: string } } })?.response?.data?.error;
+      toast.error(message || 'Could not approve the request');
+    }
+  };
+
+  const handleReject = async (request: TransferRequest) => {
+    if (!rejectReason.trim()) {
+      toast.error('Give a reason — the requesting branch sees it');
+      return;
+    }
+    try {
+      await rejectRequest.mutateAsync({ requestId: request.id, reason: rejectReason.trim() });
+      setRejectingId(null);
+      setRejectReason('');
+    } catch (err) {
+      const message = (err as { response?: { data?: { error?: string } } })?.response?.data?.error;
+      toast.error(message || 'Could not reject the request');
+    }
+  };
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isAddBranchOpen, setIsAddBranchOpen] = useState(false);
   const [search, setSearch] = useState('');
   const createBranch = useCreateBranch();
 
-  const [fromBranchId, setFromBranchId] = useState('');
-  const [toBranchId, setToBranchId] = useState('');
-  // One idempotency key per submit attempt: minted when the modal opens,
-  // kept across a failed submit so the retry is recognised as the same
-  // transfer, and regenerated after success so the next transfer is new.
-  const idempotencyKeyRef = useRef<string>('');
-  const [notes, setNotes] = useState('');
-  const [lines, setLines] = useState<DraftLine[]>([{ productId: '', quantity: 1 }]);
-
-  /**
-   * Resets the draft and opens the modal, defaulting the source to wherever
-   * the till is set — that is usually where the stock being moved is. Done in
-   * the click handler rather than an effect so the form never renders a
-   * half-stale draft.
-   */
-  const openModal = () => {
-    setFromBranchId(activeBranch?.id ?? '');
-    setToBranchId('');
-    idempotencyKeyRef.current = newIdempotencyKey();
-    setNotes('');
-    setLines([{ productId: '', quantity: 1 }]);
-    setIsModalOpen(true);
-  };
-
-  // Scoped to the source: `stock` is that location's quantity, so the picker
-  // only offers goods actually sitting on that shelf.
-  const { data: sourceProducts = [] } = useProducts({ isActive: true, branchId: fromBranchId, limit: 1000 });
-  const availableProducts = useMemo(
-    () => sourceProducts.filter((p) => (p.stock ?? 0) > 0),
-    [sourceProducts]
-  );
-  const stockAtSource = useMemo(
-    () => new Map(availableProducts.map((p) => [p.id, p.stock])),
-    [availableProducts]
-  );
-
-  const destinationOptions = useMemo(
-    () => branches.filter((b) => b.id !== fromBranchId),
-    [branches, fromBranchId]
-  );
-
-  const totalUnits = lines.reduce((sum, line) => sum + (line.quantity || 0), 0);
-
-  const overdraw = useMemo(
-    () => lines.find((line) => line.productId && line.quantity > (stockAtSource.get(line.productId) ?? 0)),
-    [lines, stockAtSource]
-  );
-
-  const isValid =
-    fromBranchId !== '' &&
-    toBranchId !== '' &&
-    toBranchId !== fromBranchId &&
-    lines.some((l) => l.productId && l.quantity > 0) &&
-    !overdraw;
-
-  const handleSubmit = async () => {
-    if (!isValid) return;
-
-    const items = lines
-      .filter((line) => line.productId && line.quantity > 0)
-      .map((line) => ({
-        productId: line.productId,
-        productName: availableProducts.find((p) => p.id === line.productId)?.name,
-        quantity: line.quantity,
-      }));
-
-    try {
-      await createTransfer.mutateAsync({
-        fromBranchId,
-        toBranchId,
-        items,
-        notes: notes.trim() || undefined,
-        idempotencyKey: idempotencyKeyRef.current || newIdempotencyKey(),
-      });
-      // Success consumes the key; the next submit is a new transfer.
-      idempotencyKeyRef.current = newIdempotencyKey();
-      setIsModalOpen(false);
-    } catch {
-      // The interceptor surfaces the reason (e.g. insufficient stock); the
-      // server rolls back, so the draft can stay open for correction.
-    }
-  };
+  // A transfer needs two *active* locations — the backend rejects inactive
+  // branches, so counting them here would enable a popup that cannot succeed.
+  const activeBranchCount = branches.filter((b) => b.status === 'active').length;
+  const needsSecondLocation = !branchesLoading && activeBranchCount < 2;
 
   const filtered = useMemo(() => {
     const term = search.trim().toLowerCase();
     if (!term) return transfers;
     return transfers.filter((t) =>
-      t.items.some((item) => item.productName.toLowerCase().includes(term)) ||
+      t.items.some(
+        (item) =>
+          item.productName.toLowerCase().includes(term) ||
+          itemSizeLabel(item).toLowerCase().includes(term) ||
+          (typeof item.productId === 'object' && item.productId?.sku
+            ? item.productId.sku.toLowerCase().includes(term)
+            : false)
+      ) ||
       (getTransferFromName(t) ?? '').toLowerCase().includes(term) ||
-      (getTransferToName(t) ?? '').toLowerCase().includes(term)
+      (getTransferToName(t) ?? '').toLowerCase().includes(term) ||
+      (getTransferStaffName(t) ?? '').toLowerCase().includes(term) ||
+      t.status.includes(term) ||
+      (t.notes ?? '').toLowerCase().includes(term) ||
+      getTransferRef(t).toLowerCase().includes(term)
     );
   }, [transfers, search]);
 
@@ -150,12 +168,25 @@ export function TransfersScreen() {
             <IconSearch size={14} />
           </span>
           <input
-            className={`${field} pl-8`}
-            placeholder="Search by product or location…"
+            className={`${field} w-full pl-8`}
+            placeholder="Search by product, location, staff, status or ref…"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
+            aria-label="Search transfers"
           />
         </div>
+        <select
+          className={field}
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value as 'all' | TransferStatus)}
+          aria-label="Filter transfers by status"
+        >
+          <option value="all">All statuses</option>
+          <option value="completed">Completed</option>
+          <option value="pending">Pending</option>
+          <option value="failed">Failed</option>
+          <option value="cancelled">Cancelled</option>
+        </select>
         <button
           onClick={() => refetch()}
           className="icon-btn"
@@ -164,19 +195,177 @@ export function TransfersScreen() {
         >
           <IconRefresh size={15} className={isFetching ? 'animate-spin' : undefined} />
         </button>
+        {canRequest && (
+          <button
+            onClick={() => setIsRequestModalOpen(true)}
+            disabled={needsSecondLocation || branchesLoading}
+            title={needsSecondLocation ? 'Add a second active location first' : 'Ask another branch or HQ to send stock here'}
+            className="flex items-center gap-1.5 h-9 px-4 rounded-lg text-[13px] font-semibold border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text)] transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <IconPlus size={14} /> Request Transfer
+          </button>
+        )}
         {canTransfer && (
-        <button
-          onClick={openModal}
-          disabled={branches.length < 2}
-          className="flex items-center gap-1.5 h-9 px-4 rounded-lg text-[13px] font-semibold text-white transition-all disabled:opacity-40 disabled:cursor-not-allowed"
-          style={{ background: 'var(--primary)' }}
-        >
-          <IconPlus size={14} /> New Transfer
-        </button>
-      )}
+          <button
+            onClick={() => setIsModalOpen(true)}
+            disabled={needsSecondLocation || branchesLoading}
+            title={needsSecondLocation ? 'Add a second active location first' : undefined}
+            className="flex items-center gap-1.5 h-9 px-4 rounded-lg text-[13px] font-semibold text-white transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+            style={{ background: 'var(--primary)' }}
+          >
+            <IconPlus size={14} /> New Transfer
+          </button>
+        )}
       </div>
 
-      {branches.length < 2 && (
+      {isBranchScoped && ownBranchName && (
+        <p className="text-[12px] text-subtle">
+          Showing transfers and requests involving <strong className="text-muted">{ownBranchName}</strong> only.
+          Use <strong className="text-muted">Request Transfer</strong> to ask another branch or HQ for stock.
+        </p>
+      )}
+
+      {/* Transfer requests: pending ones a branch is waiting on, with the
+          decision buttons for whoever may move stock out of the source. */}
+      <div
+        className="rounded-2xl border overflow-hidden"
+        style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+      >
+        <div className="px-4 py-3 border-b flex items-center gap-2" style={{ borderColor: 'var(--border)' }}>
+          <h3 className="text-[13px] font-bold text-[var(--text)]">Transfer requests</h3>
+          {transferRequests.some((r) => r.status === 'pending') && (
+            <span className="badge badge-warning">
+              {transferRequests.filter((r) => r.status === 'pending').length} pending
+            </span>
+          )}
+        </div>
+        <div className="overflow-x-auto scroll-area">
+          <table className="w-full min-w-[720px]">
+            <thead>
+              <tr className="border-b" style={{ borderColor: 'var(--border)' }}>
+                <th className="px-4 py-3 text-left text-[10px] font-bold uppercase tracking-widest text-subtle">When</th>
+                <th className="px-4 py-3 text-left text-[10px] font-bold uppercase tracking-widest text-subtle">Request</th>
+                <th className="px-4 py-3 text-left text-[10px] font-bold uppercase tracking-widest text-subtle">Product</th>
+                <th className="px-4 py-3 text-left text-[10px] font-bold uppercase tracking-widest text-subtle">Status</th>
+                <th className="px-4 py-3 text-left text-[10px] font-bold uppercase tracking-widest text-subtle">By</th>
+                <th className="px-4 py-3 text-right text-[10px] font-bold uppercase tracking-widest text-subtle">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {requestsLoading && (
+                <tr><td colSpan={6} className="px-4 py-8 text-center text-subtle text-xs">Loading requests…</td></tr>
+              )}
+              {!requestsLoading && transferRequests.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="px-4 py-8 text-center text-subtle text-xs">
+                    No transfer requests yet.{canRequest ? ' Use Request Transfer to ask another branch for stock.' : ''}
+                  </td>
+                </tr>
+              )}
+              {transferRequests.map((request) => (
+                <tr key={request.id} className="border-b last:border-0 align-top" style={{ borderColor: 'var(--border)' }}>
+                  <td className="px-4 py-3 whitespace-nowrap text-[12px] text-subtle">{fmtDate(request.createdAt)}</td>
+                  <td className="px-4 py-3">
+                    <div className="flex items-center gap-1.5 text-[12px] font-semibold whitespace-nowrap">
+                      <span>{refName(request.fromBranchId) ?? '—'}</span>
+                      <IconArrowDown size={12} className="text-subtle -rotate-90" />
+                      <span>{refName(request.toBranchId) ?? '—'}</span>
+                    </div>
+                    {isBranchScoped && (
+                      <div className="text-[11px] text-subtle">
+                        {refId(request.toBranchId) === ownBranchId ? 'Incoming request' : 'Outgoing request'}
+                      </div>
+                    )}
+                  </td>
+                  <td className="px-4 py-3">
+                    <span className="px-2 py-0.5 rounded-md text-[11px]" style={{ backgroundColor: 'var(--input-bg)' }}>
+                      {request.productName}
+                      {request.size && (
+                        <span className="font-semibold" style={{ color: 'var(--primary)' }}> · Size {request.size}</span>
+                      )}
+                      <span className="text-subtle"> ×{request.quantity}</span>
+                    </span>
+                    {request.note && <div className="mt-1 text-[11px] text-subtle">{request.note}</div>}
+                    {request.status === 'pending' && typeof request.availableAtRequest === 'number' && request.availableAtRequest < request.quantity && (
+                      <div className="mt-1 text-[11px] text-[var(--warning)]">
+                        Only {request.availableAtRequest} at the source when requested
+                      </div>
+                    )}
+                    {request.status === 'rejected' && request.rejectionReason && (
+                      <div className="mt-1 text-[11px] text-[var(--danger)]">Reason: {request.rejectionReason}</div>
+                    )}
+                  </td>
+                  <td className="px-4 py-3 whitespace-nowrap">
+                    <span className={`badge ${REQUEST_STATUS_BADGE[request.status]}`}>{request.status}</span>
+                  </td>
+                  <td className="px-4 py-3 text-[12px] text-subtle whitespace-nowrap">
+                    {refName(request.requestedBy) ?? '—'}
+                    {request.decidedBy && request.status !== 'pending' && (
+                      <div className="text-[11px]">decided by {refName(request.decidedBy) ?? '—'}</div>
+                    )}
+                  </td>
+                  <td className="px-4 py-3 whitespace-nowrap text-right">
+                    {canDecide(request) && rejectingId !== request.id && (
+                      <span className="inline-flex gap-1.5">
+                        <button
+                          onClick={() => handleApprove(request)}
+                          disabled={approveRequest.isPending}
+                          className="h-8 px-3 rounded-lg text-[12px] font-semibold text-white disabled:opacity-50"
+                          style={{ background: 'var(--primary)' }}
+                        >
+                          Approve
+                        </button>
+                        <button
+                          onClick={() => { setRejectingId(request.id); setRejectReason(''); }}
+                          className="h-8 px-3 rounded-lg text-[12px] font-semibold border border-[var(--border-strong)] bg-[var(--surface-2)] text-muted hover:text-[var(--danger)]"
+                        >
+                          Reject
+                        </button>
+                      </span>
+                    )}
+                    {canDecide(request) && rejectingId === request.id && (
+                      <span className="inline-flex items-center gap-1.5">
+                        <input
+                          className={`${field} w-44`}
+                          placeholder="Reason (requester sees it)"
+                          value={rejectReason}
+                          maxLength={500}
+                          onChange={(e) => setRejectReason(e.target.value)}
+                          aria-label="Rejection reason"
+                        />
+                        <button
+                          onClick={() => handleReject(request)}
+                          disabled={rejectRequest.isPending}
+                          className="h-8 px-3 rounded-lg text-[12px] font-semibold text-white bg-[var(--danger)] disabled:opacity-50"
+                        >
+                          Reject
+                        </button>
+                        <button
+                          onClick={() => setRejectingId(null)}
+                          className="h-8 px-2.5 rounded-lg text-[12px] font-semibold text-muted"
+                        >
+                          Back
+                        </button>
+                      </span>
+                    )}
+                    {request.status === 'pending' && refId(request.requestedBy) === user?.id && (
+                      <button
+                        onClick={() => cancelRequest.mutate(request.id)}
+                        disabled={cancelRequest.isPending}
+                        className="h-8 px-3 rounded-lg text-[12px] font-semibold text-muted hover:text-[var(--danger)] disabled:opacity-50"
+                      >
+                        Cancel request
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {needsSecondLocation && (
         <div className="flex flex-wrap items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--warning-soft)] px-4 py-3 text-[12px] text-[var(--warning)]">
           <IconAlertTriangle size={14} className="flex-shrink-0" />
           <span className="flex-1 min-w-[220px]">
@@ -185,14 +374,14 @@ export function TransfersScreen() {
             sending it out.
           </span>
           {canMakeBranch && (
-          <button
-            onClick={() => setIsAddBranchOpen(true)}
-            className="flex items-center gap-1.5 h-8 px-3.5 rounded-lg text-[12px] font-semibold text-white transition-all"
-            style={{ background: 'var(--primary)' }}
-          >
-            <IconPlus size={13} /> Add Branch
-          </button>
-        )}
+            <button
+              onClick={() => setIsAddBranchOpen(true)}
+              className="flex items-center gap-1.5 h-8 px-3.5 rounded-lg text-[12px] font-semibold text-white transition-all"
+              style={{ background: 'var(--primary)' }}
+            >
+              <IconPlus size={13} /> Add Branch
+            </button>
+          )}
         </div>
       )}
 
@@ -200,233 +389,142 @@ export function TransfersScreen() {
         className="rounded-2xl border overflow-hidden"
         style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
       >
-        <table className="w-full">
-          <thead>
-            <tr className="border-b" style={{ borderColor: 'var(--border)' }}>
-              <th className="px-4 py-3 text-left text-[10px] font-bold uppercase tracking-widest text-subtle">When</th>
-              <th className="px-4 py-3 text-left text-[10px] font-bold uppercase tracking-widest text-subtle">Movement</th>
-              <th className="px-4 py-3 text-left text-[10px] font-bold uppercase tracking-widest text-subtle">Items</th>
-              <th className="px-4 py-3 text-left text-[10px] font-bold uppercase tracking-widest text-subtle">Status</th>
-              <th className="px-4 py-3 text-left text-[10px] font-bold uppercase tracking-widest text-subtle">By</th>
-            </tr>
-          </thead>
-          <tbody>
-            {isLoading && (
-              <tr>
-                <td colSpan={5} className="px-4 py-10 text-center text-subtle text-xs">
-                  Loading transfers…
-                </td>
+        <div className="overflow-x-auto scroll-area">
+          <table className="w-full min-w-[720px]">
+            <thead>
+              <tr className="border-b" style={{ borderColor: 'var(--border)' }}>
+                <th className="px-4 py-3 text-left text-[10px] font-bold uppercase tracking-widest text-subtle">When</th>
+                <th className="px-4 py-3 text-left text-[10px] font-bold uppercase tracking-widest text-subtle">Movement</th>
+                <th className="px-4 py-3 text-left text-[10px] font-bold uppercase tracking-widest text-subtle">Items</th>
+                <th className="px-4 py-3 text-left text-[10px] font-bold uppercase tracking-widest text-subtle">Status</th>
+                <th className="px-4 py-3 text-left text-[10px] font-bold uppercase tracking-widest text-subtle">By</th>
               </tr>
-            )}
-            {!isLoading && filtered.length === 0 && (
-              <tr>
-                <td colSpan={5} className="px-4 py-10 text-center text-subtle text-xs">
-                  {search ? 'No transfers match that search.' : 'No stock has been moved between locations yet.'}
-                </td>
-              </tr>
-            )}
-            {filtered.map((transfer) => (
-              <tr key={transfer.id} className="border-b last:border-0" style={{ borderColor: 'var(--border)' }}>
-                <td className="px-4 py-3 text-[12px] text-subtle whitespace-nowrap">
-                  {fmtDate(transfer.createdAt)}
-                </td>
-                <td className="px-4 py-3">
-                  <div className="flex items-center gap-1.5 text-[12px] font-semibold whitespace-nowrap">
-                    <span>{getTransferFromName(transfer) ?? '—'}</span>
-                    <IconArrowDown size={12} className="text-subtle" />
-                    <span>{getTransferToName(transfer) ?? '—'}</span>
-                  </div>
-                </td>
-                <td className="px-4 py-3">
-                  <div className="flex flex-wrap gap-1.5">
-                    {transfer.items.map((item, i) => (
-                      <span
-                        key={`${item.productId}-${i}`}
-                        className="px-2 py-0.5 rounded-md text-[11px]"
-                        style={{ backgroundColor: 'var(--input-bg)' }}
-                      >
-                        {item.productName}
-                        <span className="text-subtle"> ×{item.quantity}</span>
-                      </span>
-                    ))}
-                  </div>
-                </td>
-                <td className="px-4 py-3 whitespace-nowrap">
-                  <span
-                    className={`badge ${
-                      transfer.status === 'completed'
-                        ? 'badge-success'
-                        : transfer.status === 'failed' || transfer.status === 'cancelled'
-                          ? 'badge-danger'
-                          : 'badge-warning'
-                    }`}
-                  >
-                    {transfer.status}
-                  </span>
-                </td>
-                <td className="px-4 py-3 text-[12px] text-subtle whitespace-nowrap">
-                  {getTransferStaffName(transfer) ?? '—'}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-
-      <Modal
-        isOpen={isModalOpen}
-        onClose={() => setIsModalOpen(false)}
-        title="New Stock Transfer"
-        width="lg"
-        footer={
-          <>
-            <button
-              onClick={() => setIsModalOpen(false)}
-              className="h-9 px-4 bg-[var(--surface-2)] border border-[var(--border-strong)] text-muted hover:text-[var(--text)] rounded-lg text-[13px] font-semibold transition-all"
-            >
-              Cancel
-            </button>
-            <button
-              onClick={handleSubmit}
-              disabled={!isValid || createTransfer.isPending}
-              className="h-9 px-4 rounded-lg text-[13px] font-semibold text-white transition-all disabled:opacity-40 disabled:cursor-not-allowed"
-              style={{ background: 'var(--primary)' }}
-            >
-              {createTransfer.isPending ? 'Moving…' : `Move ${totalUnits || ''} Unit${totalUnits === 1 ? '' : 's'}`.trim()}
-            </button>
-          </>
-        }
-      >
-        <div className="flex flex-col gap-4">
-          <SectionBar title="Transfer details" />
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <span className={label}>From</span>
-              <select
-                className={field}
-                value={fromBranchId}
-                onChange={(e) => {
-                  setFromBranchId(e.target.value);
-                  setToBranchId('');
-                  // Quantities were chosen against the old shelf.
-                  setLines([{ productId: '', quantity: 1 }]);
-                }}
-              >
-                <option value="">Select source…</option>
-                {branches.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.name}{b.type === 'head_office' ? ' (HQ)' : ''}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <span className={label}>To</span>
-              <select
-                className={field}
-                value={toBranchId}
-                onChange={(e) => setToBranchId(e.target.value)}
-                disabled={!fromBranchId}
-              >
-                <option value="">Select destination…</option>
-                {destinationOptions.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.name}{b.type === 'head_office' ? ' (HQ)' : ''}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          <div>
-            <div className="flex items-center justify-between mb-1.5">
-              <span className={label + ' mb-0'}>Items</span>
-              <button
-                onClick={() => setLines((prev) => [...prev, { productId: '', quantity: 1 }])}
-                className="flex items-center gap-1 text-[11px] font-semibold"
-                style={{ color: 'var(--primary)' }}
-              >
-                <IconPlus size={12} /> Add line
-              </button>
-            </div>
-
-            <div className="flex flex-col gap-2">
-              {lines.map((line, index) => {
-                const available = line.productId ? (stockAtSource.get(line.productId) ?? 0) : null;
-                const tooMany = available !== null && line.quantity > available;
-                return (
-                  <div key={index} className="flex items-center gap-2">
-                    <div className="relative flex-1 min-w-0">
-                      <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-subtle pointer-events-none">
-                        <IconStore size={13} />
-                      </span>
-                      <select
-                        className={`${field} pl-8`}
-                        value={line.productId}
-                        disabled={!fromBranchId}
-                        onChange={(e) => setLines((prev) =>
-                          prev.map((l, i) => i === index ? { ...l, productId: e.target.value } : l)
-                        )}
-                      >
-                        <option value="">Select product…</option>
-                        {availableProducts.map((p) => (
-                          <option key={p.id} value={p.id}>{p.name}</option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="w-28">
-                      <input
-                        type="number"
-                        min={1}
-                        className={`${field} ${tooMany ? 'border-red-500' : ''}`}
-                        value={line.quantity}
-                        onChange={(e) => setLines((prev) =>
-                          prev.map((l, i) => i === index
-                            ? { ...l, quantity: Math.max(0, parseInt(e.target.value || '0', 10) || 0) }
-                            : l)
-                        )}
-                      />
-                    </div>
+            </thead>
+            <tbody>
+              {isLoading && (
+                <tr>
+                  <td colSpan={5} className="px-4 py-10 text-center text-subtle text-xs">
+                    Loading transfers…
+                  </td>
+                </tr>
+              )}
+              {!isLoading && isError && transfers.length === 0 && (
+                <tr>
+                  <td colSpan={5} className="px-4 py-10 text-center text-xs">
+                    <span className="text-[var(--danger)]">Could not load transfers.</span>{' '}
                     <button
-                      onClick={() => setLines((prev) => prev.length === 1 ? prev : prev.filter((_, i) => i !== index))}
-                      disabled={lines.length === 1}
-                      className="icon-btn icon-btn-sm flex-shrink-0"
-                      aria-label="Remove line"
+                      onClick={() => refetch()}
+                      className="font-semibold underline"
+                      style={{ color: 'var(--primary)' }}
                     >
-                      <IconTrash size={13} />
+                      Retry
                     </button>
-                  </div>
+                  </td>
+                </tr>
+              )}
+              {!isLoading && filtered.length === 0 && !(isError && transfers.length === 0) && (
+                <tr>
+                  <td colSpan={5} className="px-4 py-10 text-center text-subtle text-xs">
+                    {search || statusFilter !== 'all'
+                      ? 'No transfers match that search or filter.'
+                      : 'No stock has been moved between locations yet.'}
+                  </td>
+                </tr>
+              )}
+              {filtered.map((transfer) => {
+                const totalUnits = transfer.items.reduce((sum, item) => sum + item.quantity, 0);
+                return (
+                  <tr key={transfer.id} className="border-b last:border-0" style={{ borderColor: 'var(--border)' }}>
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      <div className="text-[12px] text-subtle">{fmtDate(transfer.createdAt)}</div>
+                      <div className="text-[10px] font-semibold tracking-wide text-subtle">
+                        {getTransferRef(transfer)}
+                      </div>
+                    </td>
+                    <td className="px-4 py-3">
+                      <div className="flex items-center gap-1.5 text-[12px] font-semibold whitespace-nowrap">
+                        <span>{getTransferFromName(transfer) ?? '—'}</span>
+                        {/* Rotated to point right: source → destination. */}
+                        <IconArrowDown size={12} className="text-subtle -rotate-90" />
+                        <span>{getTransferToName(transfer) ?? '—'}</span>
+                      </div>
+                    </td>
+                    <td className="px-4 py-3">
+                      <div className="flex flex-wrap gap-1.5">
+                        {transfer.items.map((item, i) => (
+                          <span
+                            key={`${transfer.id}-${i}`}
+                            className="px-2 py-0.5 rounded-md text-[11px]"
+                            style={{ backgroundColor: 'var(--input-bg)' }}
+                          >
+                            {item.productName}
+                            {itemSizeLabel(item) && (
+                              <span className="font-semibold" style={{ color: 'var(--primary)' }}>
+                                {' '}· {itemSizeLabel(item)}
+                              </span>
+                            )}
+                            <span className="text-subtle"> ×{item.quantity}</span>
+                          </span>
+                        ))}
+                      </div>
+                      <div className="mt-1 text-[11px] text-subtle">
+                        {totalUnits} unit{totalUnits === 1 ? '' : 's'} total
+                        {transfer.notes ? ` · ${transfer.notes}` : ''}
+                      </div>
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      <span
+                        title={STATUS_HINTS[transfer.status]}
+                        className={`badge ${
+                          transfer.status === 'completed'
+                            ? 'badge-success'
+                            : transfer.status === 'failed' || transfer.status === 'cancelled'
+                              ? 'badge-danger'
+                              : 'badge-warning'
+                        }`}
+                      >
+                        {transfer.status}
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 text-[12px] text-subtle whitespace-nowrap">
+                      {getTransferStaffName(transfer) ?? '—'}
+                    </td>
+                  </tr>
                 );
               })}
-            </div>
-
-            {overdraw && (
-              <div className="mt-2 flex items-center gap-1.5 text-[11px] text-[var(--danger)]">
-                <IconAlertTriangle size={12} />
-                Only {stockAtSource.get(overdraw.productId) ?? 0} in stock at the source location.
-              </div>
-            )}
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <span className={label}>Handled by</span>
-              <div className="flex h-9 items-center text-[12px] text-subtle">
-                Recorded as the signed-in user
-              </div>
-            </div>
-            <div>
-              <span className={label}>Notes</span>
-              <input
-                className={field}
-                placeholder="Optional"
-                value={notes}
-                onChange={(e) => setNotes(e.target.value)}
-              />
-            </div>
-          </div>
+            </tbody>
+          </table>
         </div>
-      </Modal>
+        {totalTransfers > transfers.length && (
+          <div
+            className="border-t px-4 py-2.5 text-[11px] text-subtle"
+            style={{ borderColor: 'var(--border)' }}
+          >
+            Showing the latest {transfers.length} of {totalTransfers} transfers
+            {statusFilter !== 'all' ? ` with status “${statusFilter}”` : ''} — search
+            only covers the transfers shown.
+          </div>
+        )}
+      </div>
+
+      {/* Mounted only while open: each open starts a fresh draft with a
+          fresh idempotency key, defaulting the source to wherever the
+          till is set — that is usually where the stock being moved is. */}
+      {isRequestModalOpen && (
+        <RequestTransferModal
+          branches={branches}
+          ownBranchId={ownBranchId}
+          onClose={() => setIsRequestModalOpen(false)}
+        />
+      )}
+
+      {isModalOpen && (
+        <NewTransferModal
+          branches={branches}
+          defaultFromBranchId={activeBranch?.id}
+          onClose={() => setIsModalOpen(false)}
+        />
+      )}
 
       {/* Creating a branch here rather than sending the user off to another
           screen: the whole reason they landed on Transfers is that they need

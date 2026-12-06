@@ -1,12 +1,15 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import toast from 'react-hot-toast';
 import { ordersApi, Order, CreateOrderData } from '@/lib/api';
+import type { OrderListParams } from '@/lib/api/orders';
 import { toBranchQueryId } from '@/lib/utils/branchQuery';
 
-export type { Order, CreateOrderData } from '@/lib/api/orders';
+export type { Order, OrderItem, CreateOrderData, OrderSummary, OrderListParams } from '@/lib/api/orders';
 export { getOrderCustomerName, getOrderStaffName, getOrderBranchName } from '@/lib/api/orders';
 
-export function useOrders(filters?: { status?: string; branchId?: string; customerId?: string; startDate?: string; endDate?: string; page?: number; limit?: number; enabled?: boolean }) {
+export type OrderFilters = OrderListParams & { enabled?: boolean };
+
+export function useOrders(filters?: OrderFilters) {
   // `enabled` only controls whether the query runs (used by the Branch Details
   // panel) and is stripped so it never becomes an API parameter.
   const { enabled = true, ...query } = filters || {};
@@ -23,7 +26,7 @@ export function useOrders(filters?: { status?: string; branchId?: string; custom
 }
 
 /** Paged variant: same filters, but data is { items, pagination } for pager UI. */
-export function useOrdersPaged(filters?: { status?: string; branchId?: string; customerId?: string; startDate?: string; endDate?: string; page?: number; limit?: number; enabled?: boolean }) {
+export function useOrdersPaged(filters?: OrderFilters) {
   const { enabled = true, ...query } = filters || {};
   const branchId = toBranchQueryId(query.branchId);
   return useQuery({
@@ -49,6 +52,9 @@ export function useCreateOrder() {
   const queryClient = useQueryClient();
 
   return useMutation({
+    // Never auto-retry a sale: the idempotency key makes a manual retry
+    // safe, but a silent retry loop could mask a real failure at the till.
+    retry: false,
     mutationFn: (data: CreateOrderData) => ordersApi.create(data),
     onSuccess: (data) => {
       toast.success(`Order ${data.orderNumber} created successfully!`);
@@ -81,5 +87,13 @@ export function useUpdateOrderStatus() {
       // A restock also reverses the customer's visit count and spend.
       queryClient.invalidateQueries({ queryKey: ['customers'] });
     },
+  });
+}
+
+export function useEmailReceipt() {
+  return useMutation({
+    retry: false,
+    mutationFn: ({ orderId, email }: { orderId: string; email?: string }) =>
+      ordersApi.emailReceipt(orderId, email),
   });
 }

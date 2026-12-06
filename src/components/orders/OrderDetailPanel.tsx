@@ -16,6 +16,12 @@ const STATUS_BADGE_CLASS: Record<Order['status'], string> = {
 
 const currency = (value: number) => formatMoney(value);
 
+/** "Female · Size 42" for a sized order item, '' when unsized. */
+const itemSizeLabel = (item: { size?: string; sex?: string }): string =>
+  item.size
+    ? `${item.sex ? `${item.sex[0].toUpperCase()}${item.sex.slice(1)} · ` : ''}Size ${item.size}`
+    : '';
+
 function Field({ label, value }: { label: string; value: React.ReactNode }) {
   return (
     <div>
@@ -64,9 +70,13 @@ export function OrderDetailPanel({ isOpen, onClose, order }: OrderDetailPanelPro
         quantity: item.quantity,
         unitPrice: item.unitPrice,
         totalPrice: item.totalPrice,
+        size: item.size ?? '',
+        sex: item.sex ?? '',
       })),
       subtotal: order.subtotal,
       tax: order.tax,
+      taxRate: order.taxRate,
+      taxIncluded: order.taxIncluded,
       discount: order.discount ?? 0,
       discountRate: order.discountRate ?? 0,
       total: order.total,
@@ -81,7 +91,7 @@ export function OrderDetailPanel({ isOpen, onClose, order }: OrderDetailPanelPro
     <SidePanel
       isOpen={isOpen}
       onClose={onClose}
-      title={`Order #${order.orderNumber}`}
+      title={`Sale #${order.orderNumber}`}
       width="560px"
       footer={
         <>
@@ -95,7 +105,7 @@ export function OrderDetailPanel({ isOpen, onClose, order }: OrderDetailPanelPro
       }
     >
       <div className="flex flex-col gap-4">
-        <SectionBar title="Order summary" />
+        <SectionBar title="Sale summary" />
         {/* Header fields */}
         <div className="card p-4">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
@@ -126,6 +136,7 @@ export function OrderDetailPanel({ isOpen, onClose, order }: OrderDetailPanelPro
               <thead>
                 <tr>
                   <th>Product</th>
+                  <th>Size</th>
                   <th className="text-right">Qty</th>
                   <th className="text-right">Unit price</th>
                   <th className="text-right">Amount</th>
@@ -133,8 +144,17 @@ export function OrderDetailPanel({ isOpen, onClose, order }: OrderDetailPanelPro
               </thead>
               <tbody>
                 {order.items.map((item, i) => (
-                  <tr key={`${item.productId}-${i}`}>
+                  <tr key={`${item.productId}-${item.size ?? ''}-${i}`}>
                     <td className="font-medium">{item.productName}</td>
+                    <td>
+                      {itemSizeLabel(item) ? (
+                        <span className="inline-flex rounded-md bg-[var(--primary-soft)] px-1.5 py-0.5 text-[10px] font-extrabold text-[var(--primary)]">
+                          {itemSizeLabel(item)}
+                        </span>
+                      ) : (
+                        <span className="text-subtle">—</span>
+                      )}
+                    </td>
                     <td className="text-right tabular-nums">{item.quantity}</td>
                     <td className="text-right tabular-nums">{currency(item.unitPrice)}</td>
                     <td className="text-right font-semibold tabular-nums">{currency(item.totalPrice)}</td>
@@ -151,11 +171,11 @@ export function OrderDetailPanel({ isOpen, onClose, order }: OrderDetailPanelPro
           <div className="p-4">
           <div className="ml-auto flex w-full max-w-[280px] flex-col gap-1.5">
             <div className="flex justify-between text-[13px] text-muted">
-              <span>Subtotal</span>
-              <span className="tabular-nums">{currency(order.subtotal)}</span>
+              <span>{order.taxIncluded ? 'Subtotal (excl. tax)' : 'Subtotal'}</span>
+              <span className="tabular-nums">{currency(order.taxIncluded ? order.subtotal - order.tax : order.subtotal)}</span>
             </div>
             <div className="flex justify-between text-[13px] text-muted">
-              <span>Tax</span>
+              <span>Tax{order.taxRate !== undefined ? ` (${order.taxRate}%${order.taxIncluded ? ' included' : ''})` : ''}</span>
               <span className="tabular-nums">{currency(order.tax)}</span>
             </div>
             {!!order.discount && order.discount > 0 && (
