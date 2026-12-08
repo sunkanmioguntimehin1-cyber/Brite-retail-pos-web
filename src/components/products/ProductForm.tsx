@@ -1,9 +1,13 @@
 'use client';
-import { useState, useRef, useEffect, DragEvent, ChangeEvent } from 'react';
+import { useState, useRef, DragEvent, ChangeEvent } from 'react';
 import { Control, FieldErrors, Controller, UseFormSetValue, UseFormClearErrors, useWatch } from 'react-hook-form';
 import { IconX, IconUpload } from '@/components/ui/Icons';
 import { Barcode } from '@/components/ui/Barcode';
 import { barcodeFormatError } from '@/lib/utils/barcode';
+import {
+  processProductImage, formatBytes, dataUrlBytes,
+  PRODUCT_IMAGE_ACCEPT, PRODUCT_IMAGE_SERVER_MAX_BYTES,
+} from '@/lib/utils/productImage';
 import { useCategories, useStore } from '@/lib/hooks';
 import {
   topLevelCategories, childCategories, effectiveSizeRequirement, effectiveStoneRequirement,
@@ -605,6 +609,14 @@ interface ProductFormProps {
   clearErrors?: UseFormClearErrors<ProductFormData>;
   imagePreview: string | null;
   setImagePreview: React.Dispatch<React.SetStateAction<string | null>>;
+  /**
+   * Receives the optimised thumbnail data URL generated alongside a newly
+   * picked photo (null when the photo is removed). The parent submits it
+   * as `imageThumb`; lists/POS ship it instead of the full image.
+   */
+  setImageThumbPreview: React.Dispatch<React.SetStateAction<string | null>>;
+  /** Reports photo-optimisation progress so the parent can block submit. */
+  onImageProcessingChange?: (processing: boolean) => void;
   isEdit?: boolean;
   /** Show the per-product tax toggle + tax reference (Add Product flow only). */
   showTax?: boolean;
@@ -644,14 +656,24 @@ interface ProductFormProps {
   categoryMode?: 'select' | 'fixed';
 }
 
-export function ProductForm({ control, errors, setValue, clearErrors, imagePreview, setImagePreview, isEdit = false, showTax = false, canViewCost = true, barcode, onBarcodeChange, onRegenerateBarcode, barcodeError, barcodeNotice, wasSized = false, totalStock, originalCategoryId, headOfficeStock, categoryMode = 'select' }: ProductFormProps) {
+export function ProductForm({ control, errors, setValue, clearErrors, imagePreview, setImagePreview, setImageThumbPreview, onImageProcessingChange, isEdit = false, showTax = false, canViewCost = true, barcode, onBarcodeChange, onRegenerateBarcode, barcodeError, barcodeNotice, wasSized = false, totalStock, originalCategoryId, headOfficeStock, categoryMode = 'select' }: ProductFormProps) {
   // Categories live in the database; the previous hardcoded name list meant the
   // submitted value could never be a valid categoryId.
   const { data: categories = [] } = useCategories();
   const { data: store } = useStore();
   const [dragActive, setDragActive] = useState(false);
+  const [imageError, setImageError] = useState<string | null>(null);
   /** Visible note when a category change reshaped the size/stock fields. */
   const [categoryNotice, setCategoryNotice] = useState<string | null>(null);
+  /** Photo optimisation state: progress, result size note, rejection reason. */
+  const [imageProcessing, setImageProcessingState] = useState(false);
+  const setImageProcessing = (processing: boolean) => {
+    setImageProcessingState(processing);
+    onImageProcessingChange?.(processing);
+  };
+  const [imageInfo, setImageInfo] = useState<string | null>(null);
+  /** Guards against a slow optimisation landing after a newer pick/remove. */
+  const imagePickToken = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Live tax preview for the Add form: the price stays exactly as typed; we
@@ -779,7 +801,7 @@ export function ProductForm({ control, errors, setValue, clearErrors, imagePrevi
       flushStoneNotice();
   };
 
-  const handleDrag = (e: DragEvent<HTMLDivElement>) => {
+  const handleDrag = (e: DragEvent<HTMLElement>) => {
     e.preventDefault();
     e.stopPropagation();
     if (e.type === 'dragenter' || e.type === 'dragover') {
@@ -789,35 +811,80 @@ export function ProductForm({ control, errors, setValue, clearErrors, imagePrevi
     }
   };
 
-  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+  const handleDrop = (e: DragEvent<HTMLElement>, onFile: (file: File | null) => void) => {
     e.preventDefault();
     e.stopPropagation();
     setDragActive(false);
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      handleFile(e.dataTransfer.files[0]);
-    }
+    const file = e.dataTransfer.files?.[0];
+    if (file) void handleFile(file, onFile);
   };
 
-  const handleFile = (file: File) => {
-    if (file.type.startsWith('image/')) {
-      const reader = new FileReader();
-      reader.onload = (e) => setImagePreview(e.target?.result as string);
-      reader.readAsDataURL(file);
+  /**
+   * Every picked photo is resized/compressed in the browser before it can
+   * be saved (≤1200px main image + ≤320px thumbnail — see
+   * lib/utils/productImage). The raw phone photo never leaves the device.
+   * A rejected file (non-image, oversized, undecodable) shows why and
+   * leaves any previous photo untouched.
+   */
+  const handleFile = async (file: File, onChange: (file: File | null) => void) => {
+    const token = ++imagePickToken.current;
+    setImageError(null);
+    setImageProcessing(true);
+    try {
+      const processed = await processProductImage(file);
+      if (imagePickToken.current !== token) return;
+      setImagePreview(processed.dataUrl);
+      setImageThumbPreview(processed.thumbDataUrl);
+      onChange(file);
+      setImageInfo(
+        `Optimised for storage: ${formatBytes(processed.originalBytes)} → ` +
+        `${formatBytes(processed.bytes)} (${processed.width}×${processed.height} ` +
+        `${processed.format.toUpperCase()}), plus a ${formatBytes(processed.thumbBytes)} ` +
+        'thumbnail for lists and the POS grid.',
+      );
+    } catch (error) {
+      if (imagePickToken.current !== token) return;
+      setImageError(error instanceof Error ? error.message : 'That image could not be used.');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    } finally {
+      if (imagePickToken.current === token) setImageProcessing(false);
     }
   };
 
   const handleFileInput = (e: ChangeEvent<HTMLInputElement>, onChange: (file: File | null) => void) => {
-    if (e.target.files && e.target.files[0]) {
-      handleFile(e.target.files[0]);
-      onChange(e.target.files[0]);
-    }
+    const file = e.target.files?.[0];
+    if (file) void handleFile(file, onChange);
+    // Allow picking the same file again after removing or a rejected attempt.
+    e.target.value = '';
   };
 
   const removeImage = (onChange: (file: File | null) => void) => {
+    imagePickToken.current += 1;
+    setImageProcessing(false);
+    setImageInfo(null);
+    setImageError(null);
     onChange(null);
     setImagePreview(null);
+    setImageThumbPreview(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
+
+  // Size note for a photo that was already stored (Edit): the preview is
+  // the thumbnail when one exists, or the legacy full image when it does
+  // not — either way, say what is stored and flag a pre-compression photo
+  // worth replacing. Unchanged photos are not re-sent on save, so a large
+  // legacy image keeps working until it is replaced.
+  const storedImageBytes = imageInfo ? null : dataUrlBytes(imagePreview);
+  const storedImageNote = imageInfo
+    ?? (imagePreview && /^https:\/\//i.test(imagePreview)
+      ? 'Linked image hosted outside the shop database.'
+      : storedImageBytes !== null && storedImageBytes > PRODUCT_IMAGE_SERVER_MAX_BYTES
+        ? `Current stored photo is about ${formatBytes(storedImageBytes)} (uploaded before ` +
+          'automatic resizing). It keeps working as-is; remove and re-upload it to shrink it.'
+        : storedImageBytes !== null
+          ? `Photo preview is about ${formatBytes(storedImageBytes)}` +
+            (isEdit ? ' (thumbnail where one is stored; the full photo is kept as saved).' : '.')
+          : null);
 
   return (
     <>
@@ -827,47 +894,103 @@ export function ProductForm({ control, errors, setValue, clearErrors, imagePrevi
         <Controller
           name="image"
           control={control}
-          render={({ field }) =>
-            imagePreview ? (
-              <div className="relative w-full h-40 bg-[var(--surface-2)] border border-[var(--border-strong)] rounded-lg overflow-hidden">
-                <img src={imagePreview} alt="Preview" className="w-full h-full object-cover" />
+          render={({ field }) => (
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-start">
+              {imagePreview ? (
+                <div className="relative aspect-[4/3] w-full max-w-[220px] shrink-0 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface-2)] p-1.5">
+                  <img
+                    src={imagePreview}
+                    alt="Product preview"
+                    className="h-full w-full rounded-lg object-contain"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => removeImage(field.onChange)}
+                    className="absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--overlay)] text-white transition-all hover:bg-[var(--overlay)]"
+                    aria-label="Remove product image"
+                  >
+                    <IconX size={14} />
+                  </button>
+                  {imageInfo && (
+                    <div className="absolute bottom-3 left-3 rounded bg-[var(--overlay)] px-2 py-1 text-[10px] font-semibold text-white">
+                      New image selected
+                    </div>
+                  )}
+                </div>
+              ) : (
                 <button
                   type="button"
-                  onClick={() => removeImage(field.onChange)}
-                  className="absolute top-2 right-2 w-7 h-7 flex items-center justify-center rounded-lg bg-[var(--overlay)] text-white hover:bg-[var(--overlay)] transition-all"
+                  onClick={() => fileInputRef.current?.click()}
+                  onDragEnter={handleDrag}
+                  onDragLeave={handleDrag}
+                  onDragOver={handleDrag}
+                  onDrop={(e) => handleDrop(e, field.onChange)}
+                  disabled={imageProcessing}
+                  className={`relative aspect-[4/3] w-full max-w-[220px] shrink-0 cursor-pointer rounded-xl border-2 border-dashed transition-all disabled:cursor-wait disabled:opacity-60 ${
+                    dragActive
+                      ? 'border-[var(--primary)] bg-[var(--primary)]/5'
+                      : 'border-[var(--border-strong)] hover:border-[var(--primary)]'
+                  }`}
                 >
-                  <IconX size={14} />
+                  <span className="absolute inset-0 flex flex-col items-center justify-center gap-1 px-3 text-center">
+                    <IconUpload size={22} className="text-subtle" />
+                    <span className="text-[12px] font-semibold text-[var(--text)]">
+                      {imageProcessing ? 'Optimising photo…' : 'Upload image'}
+                    </span>
+                    <span className="text-[11px] text-subtle">
+                      {imageProcessing ? 'Resizing for the catalogue' : 'Click or drag & drop'}
+                    </span>
+                  </span>
                 </button>
-                {isEdit && (
-                  <div className="absolute bottom-2 left-2 text-[10px] text-muted bg-[var(--overlay)] px-2 py-1 rounded">
-                    New image selected
+              )}
+
+              <div className="min-w-0 flex-1">
+                <p className="text-[12px] text-muted">
+                  {imagePreview
+                    ? 'Shown on the product, in the catalogue and at the register.'
+                    : 'Choose a clear photo of the product. It will be shown in the catalogue and at the register.'}
+                </p>
+                <p className="mt-1 text-[11px] text-subtle">JPG, PNG or WebP up to 15MB · resized automatically</p>
+                {imagePreview && (
+                  <div className="mt-2.5 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      disabled={imageProcessing}
+                      className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 text-[12px] font-semibold text-[var(--text)] transition-all hover:border-[var(--primary)] disabled:cursor-wait disabled:opacity-60"
+                    >
+                      Replace image
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => removeImage(field.onChange)}
+                      className="h-8 rounded-lg border border-[color-mix(in_srgb,var(--danger)_35%,transparent)] bg-[var(--danger-soft)] px-3 text-[12px] font-semibold text-[var(--danger)] transition-all hover:bg-[var(--danger)] hover:text-white"
+                    >
+                      Remove
+                    </button>
                   </div>
                 )}
               </div>
-            ) : (
-              <div
-                className={`relative w-full h-40 border-2 border-dashed rounded-lg transition-all cursor-pointer ${dragActive ? 'border-[var(--primary)] bg-[var(--primary)]/5' : 'border-[var(--border-strong)] hover:border-[var(--border-strong)]'}`}
-                onDragEnter={handleDrag}
-                onDragLeave={handleDrag}
-                onDragOver={handleDrag}
-                onClick={() => fileInputRef.current?.click()}
-              >
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="image/*"
-                  className="hidden"
-                  onChange={(e) => handleFileInput(e, field.onChange)}
-                />
-                <div className="absolute inset-0 flex flex-col items-center justify-center">
-                  <IconUpload size={24} className="text-subtle mb-2" />
-                  <span className="text-[13px] text-muted">Drag & drop or click to upload</span>
-                  <span className="text-[11px] text-subtle mt-1">PNG, JPG, GIF up to 5MB</span>
-                </div>
-              </div>
-            )
-          }
+
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept={PRODUCT_IMAGE_ACCEPT}
+                className="hidden"
+                onChange={(e) => handleFileInput(e, field.onChange)}
+              />
+            </div>
+          )}
         />
+        {imageProcessing && (
+          <span className="text-[11px] text-muted mt-2 block">Optimising photo…</span>
+        )}
+        {imageError && (
+          <span className="text-[11px] text-[var(--danger)] mt-2 block">{imageError}</span>
+        )}
+        {!imageProcessing && storedImageNote && (
+          <span className="text-[11px] text-subtle mt-2 block">{storedImageNote}</span>
+        )}
       </div>
 
       <div className="mb-4">
