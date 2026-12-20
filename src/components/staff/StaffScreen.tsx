@@ -8,7 +8,7 @@ import { ViewStaffPanel } from './ViewStaffPanel';
 import { DeleteStaffModal } from './DeleteStaffModal';
 import { ResetStaffPinModal } from './ResetStaffPinModal';
 import { SkeletonTable } from '@/components/ui/Skeleton';
-import { useStaffPaged, useCreateStaff, useUpdateStaff, useDeleteStaff, useRoles, useBranches, Staff } from '@/lib/hooks';
+import { useStaffPaged, useCreateStaff, useUpdateStaff, useDeleteStaff, useRoles, useBranches, useStore, Staff } from '@/lib/hooks';
 import { SectionBar } from '@/components/shared/SectionBar';
 import { Pagination } from '@/components/shared/Pagination';
 import { useCan } from '@/lib/auth/can';
@@ -28,12 +28,15 @@ const roleLabels: Record<string, string> = {
   admin: 'Admin',
   manager: 'Manager',
   cashier: 'Cashier',
+  branch: 'Branch Login',
 };
 
 function roleBadge(member: Staff) {
   return {
     className: member.roleColor ?? roleColors[member.role] ?? 'bg-[var(--primary-soft)] text-[var(--primary)]',
-    label: member.roleName ?? roleLabels[member.role] ?? member.role,
+    // A branch login is a shared location account, not a person — label it
+    // as such wherever a staff row could show it.
+    label: member.role === 'branch' ? 'Branch Login' : member.roleName ?? roleLabels[member.role] ?? member.role,
   };
 }
 
@@ -54,8 +57,27 @@ export function StaffScreen() {
   const [viewPanelStaff, setViewPanelStaff] = useState<Staff | null>(null);
   const [pinStaff, setPinStaff] = useState<Staff | null>(null);
 
-  const { has } = useCan();
+  const { has, user } = useCan();
   const canManage = has('staff:manage');
+  // Manager passcode resets: when the store toggle is ON, a manager may
+  // reset passcodes for staff in their OWN branch only, never for admins.
+  // This only decides whether the button shows — the server re-checks the
+  // toggle, the branch and the target's role on every reset (including
+  // custom roles holding staff:manage/roles:manage, which the button
+  // cannot see from the row alone).
+  const { data: store } = useStore();
+  const managersMayResetPasscodes =
+    store?.settings?.security?.managersMayResetPasscodes === true;
+  const canResetPasscode = (member: Staff) =>
+    canManage ||
+    (managersMayResetPasscodes &&
+      user?.role === 'manager' &&
+      !!user?.branchId &&
+      !!member.branchId &&
+      String(member.branchId) === String(user.branchId) &&
+      member.role !== 'administrator' &&
+      member.role !== 'super-admin' &&
+      member.role !== 'admin');
 
   const [page, setPage] = useState(1);
   const { data: paged, isLoading, isFetching } = useStaffPaged({
@@ -66,7 +88,16 @@ export function StaffScreen() {
     page,
     limit: 25,
   });
-  const staff = paged?.items ?? EMPTY_STAFF;
+  const staff = useMemo(
+    () =>
+      // Branch logins are not staff members: the backend already excludes
+      // role `branch` from this list by default, but drop any that slip
+      // through (e.g. a stale cached page) so no Staff-page action — view,
+      // passcode, edit or delete — can ever target a branch account.
+      // Branch logins are managed from the Branches page only.
+      (paged?.items ?? EMPTY_STAFF).filter((member) => member.role !== 'branch'),
+    [paged?.items]
+  );
   const pagination = paged?.pagination ?? { page, limit: 25, total: staff.length, pages: 1 };
   const { data: allRoles = [] } = useRoles();
   const roles = allRoles.filter((role) => role.key !== 'branch');
@@ -97,7 +128,9 @@ export function StaffScreen() {
       // Both are hashed server-side; an admin creating an account needs to
       // actually set them, otherwise the member can never sign in.
       password: data.password || undefined,
+      confirmPassword: data.confirmPassword || undefined,
       pin: data.pin || undefined,
+      confirmPin: data.confirmPin || undefined,
       role: data.role,
       status: data.status,
       // An empty select means "not chosen", which the backend reads as the
@@ -124,8 +157,8 @@ export function StaffScreen() {
         email: data.email,
         phone: data.phone,
         // Empty strings are dropped: sending '' would hash an empty password.
-        ...(data.password ? { password: data.password } : {}),
-        ...(data.pin ? { pin: data.pin } : {}),
+        ...(data.password ? { password: data.password, confirmPassword: data.confirmPassword } : {}),
+        ...(data.pin ? { pin: data.pin, confirmPin: data.confirmPin } : {}),
         role: data.role,
         status: data.status,
         // Always sent, even when empty: this is how someone is moved back to
@@ -142,6 +175,9 @@ export function StaffScreen() {
   return (
     <div className="flex flex-col gap-4">
       <SectionBar title="Staff members" />
+      <p className="text-[12px] text-muted -mt-2">
+        Staff here are people. A branch&apos;s shared login is managed under Branches — it is not a staff member.
+      </p>
       <div className="grid grid-cols-4 gap-3">
         <div className="bg-[var(--surface-2)] border border-[var(--border)] rounded-xl p-4">
           <div className="text-[10px] text-subtle font-bold uppercase tracking-widest mb-1.5">Total Staff</div>
@@ -274,26 +310,29 @@ export function StaffScreen() {
                         >
                           <IconEye size={14} />
                         </button>
+                        {/* Labelled, not icon-only: this is the forgotten-
+                            passcode recovery path, so it has to be
+                            findable. "Set" when they have no passcode
+                            yet, "Reset" when replacing one. The backend
+                            re-checks authority and refuses anyone whose
+                            role outranks the caller — and, for managers,
+                            anyone outside their own branch or any admin.
+                            Managers only see this button at all when the
+                            store toggle is on (see canResetPasscode). */}
+                        {canResetPasscode(member) && member.role !== 'branch' && (
+                        <button
+                          onClick={() => setPinStaff(member)}
+                          className="h-7 flex items-center gap-1 px-2 rounded-md text-[11px] font-semibold text-muted hover:text-[var(--warning)] hover:bg-[var(--warning-soft)] transition-all whitespace-nowrap"
+                          title={member.hasPin === false
+                            ? `Set a POS passcode for ${member.name}`
+                            : `Reset ${member.name}'s POS passcode`}
+                        >
+                          <IconLock size={12} />
+                          {member.hasPin === false ? 'Set passcode' : 'Reset passcode'}
+                        </button>
+                        )}
                         {canManage && (
                           <>
-                            {/* Labelled, not icon-only: this is the forgotten-
-                                passcode recovery path, so it has to be
-                                findable. "Set" when they have no passcode
-                                yet, "Reset" when replacing one. The backend
-                                re-checks staff:manage and refuses anyone
-                                whose role outranks the caller. */}
-                            {member.role !== 'branch' && (
-                            <button
-                              onClick={() => setPinStaff(member)}
-                              className="h-7 flex items-center gap-1 px-2 rounded-md text-[11px] font-semibold text-muted hover:text-[var(--warning)] hover:bg-[var(--warning-soft)] transition-all whitespace-nowrap"
-                              title={member.hasPin === false
-                                ? `Set a POS passcode for ${member.name}`
-                                : `Reset ${member.name}'s POS passcode`}
-                            >
-                              <IconLock size={12} />
-                              {member.hasPin === false ? 'Set passcode' : 'Reset passcode'}
-                            </button>
-                            )}
                             <button
                               onClick={() => {
                                 setSelectedStaff(member);

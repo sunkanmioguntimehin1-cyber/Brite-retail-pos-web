@@ -16,7 +16,7 @@ export {
   type PopulatedCustomerRef, type PopulatedNameRef,
   getOrderCustomerName, getOrderStaffName, getOrderBranchName,
 } from './orders';
-export { customersApi, type Customer, type CreateCustomerData, type CustomerListParams } from './customers';
+export { customersApi, type Customer, type CreateCustomerData, type CustomerListParams, type CustomerSpendByStaffRow, type CustomerSpendByStaffParams } from './customers';
 export { branchesApi, type Branch, type CreateBranchData } from './branches';
 export {
   transfersApi, type StockTransfer, type CreateTransferData, type TransferItem,
@@ -36,7 +36,20 @@ export {
 export {
   attendanceApi, type AttendanceRecord, type AttendanceStatus, type AttendanceToday,
   type AttendanceRosterEntry, type ClockData, type AttendanceHistoryParams,
+  type LeaveDayStatus,
 } from './attendance';
+export {
+  leaveApi, type LeaveSetting, type LeaveBalance, type LeaveTypeBalance, type LeaveRequest,
+  type LeaveRequestStatus, type LeaveRequestType, type LeaveHalfDay, type OffDay,
+  type LeaveCalendarEntry, LEAVE_TYPE_LABELS, WEEKDAYS,
+} from './leave';
+export {
+  notificationsApi,
+  type AppNotification,
+  type NotificationPreferences,
+  type NotificationToggles,
+  type SalesMode,
+} from './notifications';
 export {
   activityApi, type ActivityEntry, type ActivityParams, ACTIVITY_TYPE_LABELS,
 } from './activity';

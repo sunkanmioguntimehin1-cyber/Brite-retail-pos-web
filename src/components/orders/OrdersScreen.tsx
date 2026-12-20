@@ -7,7 +7,7 @@ import {
 import { Modal } from '@/components/ui/Modal';
 import { SkeletonTable } from '@/components/ui/Skeleton';
 import {
-  useOrdersPaged, useUpdateOrderStatus, Order,
+  useOrdersPaged, useOrder, useUpdateOrderStatus, useStaff, Order,
   getOrderCustomerName, getOrderStaffName, getOrderBranchName,
 } from '@/lib/hooks';
 import { SectionBar } from '@/components/shared/SectionBar';
@@ -36,6 +36,7 @@ const STATUS_OPTIONS: { value: Order['status']; label: string }[] = [
 
 const ALL_STATUSES = 'all';
 const ALL_BRANCHES = 'all';
+const ALL_STAFF = 'all';
 const ALL_PAYMENT_METHODS = 'all';
 
 const PAYMENT_OPTIONS: { value: 'cash' | 'transfer' | 'pos'; label: string }[] = [
@@ -146,7 +147,10 @@ const RESTOCKING_ACTIONS: { value: Order['status']; label: string; verb: string 
  * Branch scoping is enforced server-side: without `pos:any-branch` the
  * list only ever contains the caller's branch, so the branch filter is
  * locked to that branch here instead of offering a choice the server
- * would override.
+ * would override. Staff scoping is the same rule one level down: a
+ * scoped staff member only ever sees their own sales (server-forced),
+ * a branch login sees its branch's staff, and any-branch callers may
+ * filter by any seller.
  */
 export function OrdersScreen() {
   const [search, setSearch]   = useState('');
@@ -154,13 +158,40 @@ export function OrdersScreen() {
   const [statusF, setStatusF] = useState<string>(ALL_STATUSES);
   const [dateF, setDateF]     = useState<DateRangeKey | 'All'>('Today');
   const [branchF, setBranchF] = useState<string>(ALL_BRANCHES);
+  const [staffF, setStaffF] = useState<string>(ALL_STAFF);
   const [paymentF, setPaymentF] = useState<string>(ALL_PAYMENT_METHODS);
   const [pendingAction, setPendingAction] = useState<{ order: Order; status: Order['status'] } | null>(null);
   const updateStatus = useUpdateOrderStatus();
   const { has, user } = useCan();
   const canManageOrders = has('orders:manage');
   const canSeeAllBranches = has('pos:any-branch');
-  const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
+  // Staff filter: any-branch callers pick any seller; a branch login picks
+  // staff of its branch. Scoped staff (cashier) get no picker — the server
+  // forces their list to their own sales, shown as a "My sales" chip below.
+  const canFilterStaff = canSeeAllBranches || user?.role === 'branch';
+  const { data: filterStaff = [] } = useStaff({
+    branchId: canSeeAllBranches && branchF !== ALL_BRANCHES ? branchF : undefined,
+    limit: 1000,
+    enabled: canFilterStaff,
+  });
+  // The detail panel re-fetches the single order by id (rather than
+  // reusing the list row): that is the read the server scopes by branch
+  // AND staff, so a sale outside the caller's scope answers 403 and the
+  // panel can say so — the scoped list would never offer the row at all.
+  const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
+  const detail = useOrder(selectedOrderId ?? '');
+  const detailError = detail.error as { response?: { status?: number; data?: { error?: string } } } | null;
+  const detailDenied = detailError?.response?.status === 403;
+  const detailLoadError = detail.isError
+    ? {
+        denied: detailDenied,
+        message:
+          detailError?.response?.data?.error ??
+          (detailDenied
+            ? 'This sale is not available for your branch or role.'
+            : 'Could not load this sale. Please try again.'),
+      }
+    : null;
   const [page, setPage] = useState(1);
 
   // Search runs server-side (order #, customer, product) so it covers
@@ -191,6 +222,10 @@ export function OrdersScreen() {
     status: statusF !== ALL_STATUSES ? statusF : undefined,
     // Scoped users send no branch: the server pins them to their own.
     branchId: canSeeAllBranches && branchF !== ALL_BRANCHES ? branchF : undefined,
+    // Staff of record. Scoped staff send none: the server forces the list
+    // to their own sales. A branch+staff pair that disagrees is rejected
+    // server-side, so switching branch drops the staff choice (below).
+    staffId: canFilterStaff && staffF !== ALL_STAFF ? staffF : undefined,
     paymentMethod: paymentF !== ALL_PAYMENT_METHODS ? paymentF : undefined,
     search: debouncedSearch || undefined,
     summary: true,
@@ -301,7 +336,7 @@ export function OrdersScreen() {
             <option value="All">All Dates</option>
           </select>
           {canSeeAllBranches ? (
-            <select className={selectCls} value={branchF} onChange={e => { setBranchF(e.target.value); setPage(1); }} aria-label="Branch">
+            <select className={selectCls} value={branchF} onChange={e => { setBranchF(e.target.value); setStaffF(ALL_STAFF); setPage(1); }} aria-label="Branch">
               <option value={ALL_BRANCHES}>All Branches</option>
               {branches.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}
             </select>
@@ -312,6 +347,20 @@ export function OrdersScreen() {
             >
               <IconStore size={13} className="text-subtle" />
               {ownBranchName ?? 'Your branch'}
+            </span>
+          )}
+          {canFilterStaff ? (
+            <select className={selectCls} value={staffF} onChange={e => { setStaffF(e.target.value); setPage(1); }} aria-label="Staff">
+              <option value={ALL_STAFF}>All Staff</option>
+              <option value="me">My sales</option>
+              {filterStaff.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+          ) : (
+            <span
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--input-bg)] px-3 text-[13px] font-semibold text-muted"
+              title="You can only see your own sales"
+            >
+              My sales
             </span>
           )}
           <select className={selectCls} value={statusF} onChange={e => { setStatusF(e.target.value); setPage(1); }} aria-label="Status">
@@ -387,7 +436,7 @@ export function OrdersScreen() {
                     <td className="px-3.5 py-3 border-b border-[var(--border)]">
                       <div className="flex items-center gap-1">
                         <button
-                          onClick={() => setSelectedOrder(o)}
+                          onClick={() => setSelectedOrderId(o.id)}
                           className="w-7 h-7 flex items-center justify-center rounded-md bg-[var(--surface-2)] border border-[var(--border-strong)] text-muted hover:text-[var(--text)] transition-all"
                           title="View sale details"
                           aria-label={`View sale ${o.orderNumber}`}
@@ -495,9 +544,11 @@ export function OrdersScreen() {
       </Modal>
 
       <OrderDetailPanel
-        isOpen={selectedOrder !== null}
-        onClose={() => setSelectedOrder(null)}
-        order={selectedOrder}
+        isOpen={selectedOrderId !== null}
+        onClose={() => setSelectedOrderId(null)}
+        order={detail.data ?? null}
+        isLoading={detail.isLoading || detail.isFetching}
+        loadError={detailLoadError}
       />
     </div>
   );

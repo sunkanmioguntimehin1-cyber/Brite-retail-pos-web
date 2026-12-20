@@ -1,6 +1,6 @@
-import type { StaffClockStatus } from '@/lib/api/staff';
+import type { StaffClockStatus, LeaveDayStatus } from '@/lib/api/staff';
 
-export type { StaffClockStatus };
+export type { StaffClockStatus, LeaveDayStatus };
 
 export interface Staff {
   id: string;
@@ -20,6 +20,12 @@ export interface Staff {
   hasPin?: boolean;
   /** Current clock state; present on list/member reads. */
   clock?: StaffClockStatus;
+  /**
+   * Today's leave/off state: approved leave or an off day. The POS
+   * picker treats it as not selectable, and the server sale gate blocks
+   * it too.
+   */
+  leaveStatus?: LeaveDayStatus | null;
   createdAt?: string;
 }
 
@@ -29,7 +35,11 @@ export interface StaffFormData {
   role: string;
   phone?: string;
   password?: string;
+  /** Must match `password` when a password is set; never sent on its own. */
+  confirmPassword?: string;
   pin?: string;
+  /** Must match `pin` when a PIN is set; never sent on its own. */
+  confirmPin?: string;
   status: 'active' | 'inactive';
   /** Empty means the head office — the location new stock is received at. */
   branchId?: string;
@@ -41,7 +51,9 @@ export const emptyStaffFormData: StaffFormData = {
   role: 'cashier',
   phone: '',
   password: '',
+  confirmPassword: '',
   pin: '',
+  confirmPin: '',
   status: 'active',
   branchId: '',
 };

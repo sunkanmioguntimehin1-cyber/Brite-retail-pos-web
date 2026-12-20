@@ -1,5 +1,8 @@
 import api from './axios';
 import { appendPagination, toPagedResult, type PaginationMeta, type PaginationParams, type PagedResult } from './pagination';
+import type { LeaveDayStatus } from './leave';
+
+export type { LeaveDayStatus } from './leave';
 
 /**
  * A staff member's current clock state, as judged by the server
@@ -53,6 +56,12 @@ export interface Staff {
   hasPin?: boolean;
   /** Current clock state; present on list/member reads. */
   clock?: StaffClockStatus;
+  /**
+   * Today's leave/off state (leave.service.js shape): approved leave or
+   * an off day. Present on list/member reads. The POS picker treats it
+   * as not selectable, and the server sale gate blocks it too.
+   */
+  leaveStatus?: LeaveDayStatus | null;
   createdAt: string;
 }
 
@@ -61,7 +70,11 @@ export interface CreateStaffData {
   email?: string;
   phone?: string;
   password?: string;
+  /** Must match `password` when a password is sent; the server rejects a mismatch. */
+  confirmPassword?: string;
   pin?: string;
+  /** Must match `pin` when a PIN is sent; the server rejects a mismatch. */
+  confirmPin?: string;
   /** A role key that must exist — the backend validates it against /api/roles. */
   role: string;
   status?: 'active' | 'inactive';
@@ -123,15 +136,15 @@ export const staffApi = {
    * response is the public staff record (`hasPin: true`); the PIN/hash are
    * never returned.
    */
-  resetPin: (staffId: string, pin: string) =>
-    api.put<{ success: boolean; staff: Staff }>(`/api/staff/${staffId}/pin`, { pin })
+  resetPin: (staffId: string, pin: string, confirmPin?: string) =>
+    api.put<{ success: boolean; staff: Staff }>(`/api/staff/${staffId}/pin`, { pin, confirmPin })
       .then(res => res.data),
 
   /** Set the signed-in user's own POS passcode. `currentPin` is required when one already exists. */
-  setMyPin: (data: { pin: string; currentPin?: string }) =>
+  setMyPin: (data: { pin: string; currentPin?: string; confirmPin?: string }) =>
     api.put<{ success: boolean }>('/api/staff/me/pin', data).then(res => res.data),
 
   /** Change the signed-in user's own login password; the current one is always required. */
-  changeMyPassword: (data: { currentPassword: string; newPassword: string }) =>
+  changeMyPassword: (data: { currentPassword: string; newPassword: string; confirmPassword?: string }) =>
     api.put<{ success: boolean }>('/api/staff/me/password', data).then(res => res.data),
 };
