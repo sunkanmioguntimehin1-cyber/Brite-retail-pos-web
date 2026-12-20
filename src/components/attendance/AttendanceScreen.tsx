@@ -9,6 +9,8 @@ import {
 import { useAuthStore } from '@/store/authStore';
 import { can, isSuperAdmin } from '@/lib/auth/can';
 import { SectionBar } from '@/components/shared/SectionBar';
+import { LeavePanel } from './LeavePanel';
+import { PasswordField } from '@/components/shared/PasswordField';
 import { Modal } from '@/components/ui/Modal';
 import { IconDownload, IconEdit, IconPlus, IconRefresh } from '@/components/ui/Icons';
 
@@ -28,18 +30,22 @@ import { IconDownload, IconEdit, IconPlus, IconRefresh } from '@/components/ui/I
  * out or get an admin correction, then clock in again.
  */
 
-const STATUS_LABELS: Record<AttendanceStatus | 'not-in', string> = {
+const STATUS_LABELS: Record<AttendanceStatus | 'not-in' | 'off' | 'on-leave', string> = {
   present: 'Present',
   'still-clocked-in': 'In now',
   'missing-clock-out': 'Missing clock-out',
   'not-in': 'Not in yet',
+  off: 'Off',
+  'on-leave': 'On leave',
 };
 
-const STATUS_BADGE: Record<AttendanceStatus | 'not-in', string> = {
+const STATUS_BADGE: Record<AttendanceStatus | 'not-in' | 'off' | 'on-leave', string> = {
   present: 'badge badge-success',
   'still-clocked-in': 'badge badge-primary',
   'missing-clock-out': 'badge badge-danger',
   'not-in': 'badge badge-neutral',
+  off: 'badge badge-neutral',
+  'on-leave': 'badge badge-warning',
 };
 
 const fmtTime = (iso?: string | null) =>
@@ -105,7 +111,14 @@ function errorMessage(error: unknown, fallback: string): string {
   return data?.error || fallback;
 }
 
-export function AttendanceScreen() {
+export function AttendanceScreen({
+  onGoToSettings,
+  highlightLeaveRequestId,
+}: {
+  onGoToSettings?: () => void;
+  /** From a notification link (?requestId=): highlight that leave request in the Leave panel. */
+  highlightLeaveRequestId?: string | null;
+} = {}) {
   const user = useAuthStore((s) => s.user);
   const queryClient = useQueryClient();
   const isBranchLogin = user?.role === 'branch';
@@ -317,7 +330,11 @@ export function AttendanceScreen() {
             <p className="mt-1 text-[12.5px] text-muted">
               {mineQuery.isLoading
                 ? 'Loading your clock state…'
-                : myOpen
+                : mineQuery.data?.leaveStatus?.kind === 'on-leave'
+                  ? `You are on approved leave until ${mineQuery.data.leaveStatus.endDate} (${mineQuery.data.leaveStatus.reason}) — you cannot clock in or sell until you are back.`
+                  : mineQuery.data?.leaveStatus?.kind === 'off'
+                    ? `You are off today (${mineQuery.data.leaveStatus.reason}) — you cannot clock in or sell today.`
+                    : myOpen
                   ? myOpen.isStale || myClock?.status === 'stale-clock-in'
                     ? `You have a stale clock-in since ${fmtDateTime(myOpen.clockInAt)}${myOpen.branchName ? ` at ${myOpen.branchName}` : ''} — it does not count for today or for sales. Clock out (or ask an admin to correct it), then clock in again.`
                     : myClock?.status === 'future-clock-in'
@@ -326,7 +343,8 @@ export function AttendanceScreen() {
                   : 'You are not clocked in. Clock in when you resume work — sales cannot be attributed to you until you do.'}
             </p>
             {/* State machine: clocked in (incl. stale) => only Clock out;
-                not clocked in => only Clock in. */}
+                not clocked in => only Clock in. Off / on leave => neither:
+                the server blocks clock-in on those days. */}
             {!mineQuery.isLoading && (
               <div className="mt-3 flex gap-2">
                 {myOpen ? (
@@ -337,7 +355,7 @@ export function AttendanceScreen() {
                   >
                     {selfClock.isPending ? 'Clocking out…' : 'Clock out'}
                   </button>
-                ) : (
+                ) : !mineQuery.data?.leaveStatus ? (
                   <button
                     className="btn btn-primary"
                     disabled={selfClock.isPending}
@@ -345,7 +363,7 @@ export function AttendanceScreen() {
                   >
                     {selfClock.isPending ? 'Clocking in…' : 'Clock in'}
                   </button>
-                )}
+                ) : null}
               </div>
             )}
           </div>
@@ -360,6 +378,10 @@ export function AttendanceScreen() {
               Select a staff member of this branch; they enter their own passcode to resume or
               close. {isBranchLogin && 'The branch login itself never clocks in.'}{' '}
               {clockStateText(tillMember, tillBranchName)}
+              {tillMember?.leaveStatus?.kind === 'on-leave' &&
+                ` ${tillMember.name} is on approved leave until ${tillMember.leaveStatus.endDate} — they cannot clock in.`}
+              {tillMember?.leaveStatus?.kind === 'off' &&
+                ` ${tillMember.name} is off today (${tillMember.leaveStatus.reason}) — they cannot clock in.`}
               {tillMember?.hasPin === false &&
                 ' They have no passcode set, so they cannot clock at the till — an admin can set one from Staff management, or they can use their own My clock card.'}
             </p>
@@ -394,20 +416,24 @@ export function AttendanceScreen() {
                 {(tillStaffQuery.data ?? []).map((member) => (
                   <option key={member.id} value={member.id}>
                     {member.name}
-                    {member.clock?.status === 'clocked-in'
-                      ? ` — in since ${fmtClockTime(member.clock.clockInAt)}`
-                      : member.clock?.status === 'clocked-in-elsewhere'
-                        ? ` — in at ${member.clock.branchName || 'another branch'} since ${fmtClockTime(member.clock.clockInAt)}`
-                        : member.clock?.isClockedIn
-                          ? ' — stale clock-in'
-                          : ' — not clocked in'}
+                    {member.leaveStatus?.kind === 'on-leave'
+                      ? ` — on leave until ${member.leaveStatus.endDate}`
+                      : member.leaveStatus?.kind === 'off'
+                        ? ' — off today'
+                        : member.clock?.status === 'clocked-in'
+                          ? ` — in since ${fmtClockTime(member.clock.clockInAt)}`
+                          : member.clock?.status === 'clocked-in-elsewhere'
+                            ? ` — in at ${member.clock.branchName || 'another branch'} since ${fmtClockTime(member.clock.clockInAt)}`
+                            : member.clock?.isClockedIn
+                              ? ' — stale clock-in'
+                              : ' — not clocked in'}
                     {member.hasPin === false ? ' (no passcode)' : ''}
                   </option>
                 ))}
               </select>
-              <input
+              <PasswordField
                 className="input"
-                type="password"
+                toggleLabel="passcode"
                 inputMode="numeric"
                 autoComplete="off"
                 placeholder="Passcode"
@@ -433,7 +459,7 @@ export function AttendanceScreen() {
                 ) : (
                   <button
                     className="btn btn-primary"
-                    disabled={!tillPin || tillMember.hasPin === false || tillClock.isPending}
+                    disabled={!tillPin || tillMember.hasPin === false || !!tillMember.leaveStatus || tillClock.isPending}
                     onClick={() => tillClock.mutate('in')}
                   >
                     {tillClock.isPending ? 'Clocking in…' : `Clock in ${tillMember.name.split(' ')[0]}`}
@@ -503,9 +529,18 @@ export function AttendanceScreen() {
               </span>
             )}
             <span className="badge badge-neutral">{today.summary.notIn} not in yet</span>
+            {today.summary.off > 0 && (
+              <span className="badge badge-neutral">{today.summary.off} off</span>
+            )}
+            {today.summary.onLeave > 0 && (
+              <span className="badge badge-warning">{today.summary.onLeave} on leave</span>
+            )}
           </div>
         )}
       </div>
+
+      {/* Leave & off days */}
+      <LeavePanel onGoToSettings={onGoToSettings} highlightLeaveRequestId={highlightLeaveRequestId} />
 
       {/* Today board */}
       <div className="card overflow-x-auto">
