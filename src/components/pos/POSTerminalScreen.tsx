@@ -5,6 +5,7 @@ import toast from 'react-hot-toast';
 import { IconChevronRight } from '@/components/ui/Icons';
 import { ProductInfoPanel } from './ProductInfoPanel';
 import { AddCustomerModal } from './AddCustomerModal';
+import { DiscountRequestModal } from './DiscountRequestModal';
 import { StaffSelectionModal } from './StaffSelectionModal';
 import { ReceiptModal } from './ReceiptModal';
 import { SaleHeader } from './SaleHeader';
@@ -40,6 +41,10 @@ import {
   useCreateOrder,
   useActiveBranch,
   useStore,
+  useDiscountRequest,
+  useCreateDiscountRequest,
+  useCancelDiscountRequest,
+  type DiscountRequest,
   getProductCategoryId,
 } from '@/lib/hooks';
 import { useCan } from '@/lib/auth/can';
@@ -83,11 +88,15 @@ export function POSTerminalScreen({ onGoToAttendance }: { onGoToAttendance?: () 
   });
   const { data: store, isLoading: isLoadingStore } = useStore();
   const { has } = useCan();
-  // Discounts and switching tax on (when prices exclude tax) need manager
-  // approval (enforced server-side too). See lib/utils/tax.ts.
+  // Switching tax on (when prices exclude tax) needs manager approval
+  // (enforced server-side too). See lib/utils/tax.ts. Discounts do NOT
+  // use this permission any more: they need an approved discount
+  // request (below), whatever this permission says.
   const canDiscount = has('pos:discount');
   const createOrder = useCreateOrder();
   const createCustomer = useCreateCustomer();
+  const createDiscountRequest = useCreateDiscountRequest();
+  const cancelDiscountRequest = useCancelDiscountRequest();
 
   /**
    * Configured payment methods, via the shared helpers: transfer/POS are
@@ -133,7 +142,39 @@ export function POSTerminalScreen({ onGoToAttendance }: { onGoToAttendance?: () 
   // selling prices exclude tax; when they include it, the toggle is
   // disabled and the tax portion is extracted for the receipt instead.
   const [taxEnabled, setTaxEnabled] = useState(false);
-  const [discountEnabled, setDiscountEnabled] = useState(false);
+  // Discount by approval: the open request for this sale, if one was
+  // asked for. Null means no discount — the till can never switch one
+  // on by itself. Only an approved (and unexpired) request discounts
+  // the sale; see the totals below and handleStaffSelect.
+  const [discountRequest, setDiscountRequest] = useState<DiscountRequest | null>(null);
+  const [isDiscountModalOpen, setIsDiscountModalOpen] = useState(false);
+
+  // While a discount request waits on an admin, poll its status every
+  // 5s so the discount lands on the sale the moment it is approved (or
+  // the till shows the rejection reason). Only while the sale is still
+  // open — once it completes, the request is spent and polling stops.
+  const discountRequestQuery = useDiscountRequest(discountRequest?.id ?? null, {
+    pollWhilePending: stage === 'sell' || stage === 'checkout',
+  });
+  // Sync the polled decision into the till state the moment it lands
+  // (render-time adjustment, the same pattern StaffSelectionModal uses
+  // for its passcode reset — no effect, no cascading render).
+  const [prevPolledRequest, setPrevPolledRequest] = useState(discountRequestQuery.data);
+  if (discountRequestQuery.data !== prevPolledRequest) {
+    setPrevPolledRequest(discountRequestQuery.data);
+    const fresh = discountRequestQuery.data;
+    if (
+      fresh &&
+      fresh.id === discountRequest?.id &&
+      (fresh.status !== discountRequest.status ||
+        fresh.expired !== discountRequest.expired ||
+        fresh.decisionNote !== discountRequest.decisionNote ||
+        fresh.decidedByName !== discountRequest.decidedByName)
+    ) {
+      setDiscountRequest(fresh);
+    }
+  }
+
   const [search, setSearch] = useState('');
   const [activeCat, setActiveCat] = useState<string>(ALL_CATEGORIES);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -353,6 +394,17 @@ export function POSTerminalScreen({ onGoToAttendance }: { onGoToAttendance?: () 
     );
 
   const clearCart = () => {
+    // A live discount request dies with the sale: cancel it so the
+    // approval never carries over to the next sale. Fire-and-forget —
+    // clearing the cart must not wait on the network — and only for
+    // requests that are still live (a spent one is already 'used').
+    if (
+      discountRequest &&
+      (discountRequest.status === 'pending' || discountRequest.status === 'approved')
+    ) {
+      cancelDiscountRequest.mutate(discountRequest.id);
+    }
+    setDiscountRequest(null);
     setCart([]);
     setCashInput('');
     setSelectedCustomer(null);
@@ -360,7 +412,6 @@ export function POSTerminalScreen({ onGoToAttendance }: { onGoToAttendance?: () 
     setSelectedBankId(null);
     setSelectedTerminalId(null);
     setTaxEnabled(false);
-    setDiscountEnabled(false);
     setCompletedSaleData(null);
     setSizePickerProduct(null);
     setChangeSizeLineKey(null);
@@ -373,7 +424,13 @@ export function POSTerminalScreen({ onGoToAttendance }: { onGoToAttendance?: () 
 
   const taxRate = store?.settings?.tax?.rate ?? 8.25;
   const taxIncluded = store?.settings?.tax?.includedInPrice ?? false;
-  const discountRate = store?.settings?.discount?.rate ?? 0;
+  // The store discount rate is only the suggested rate prefilled on a
+  // request. What discounts THIS sale is the approved request, at the
+  // REQUEST's rate — never the store rate.
+  const suggestedDiscountRate = store?.settings?.discount?.rate ?? 0;
+  const approvedDiscountRequest =
+    discountRequest?.status === 'approved' && !discountRequest.expired ? discountRequest : null;
+  const discountRate = approvedDiscountRequest?.requestedRate ?? 0;
   // Money in kobo, mirroring the server exactly (unit price rounded to
   // kobo, then × quantity) so the total the cashier collects is the total
   // the server validates payments against. Only products flagged taxable
@@ -396,7 +453,7 @@ export function POSTerminalScreen({ onGoToAttendance }: { onGoToAttendance?: () 
       // server rejects a switched-on tax from such a cashier anyway.
       taxEnabled: taxEnabled && canDiscount,
       discountRate,
-      applyDiscount: discountEnabled && canDiscount,
+      applyDiscount: !!approvedDiscountRequest,
     });
     return {
       subtotal: subtotalKobo / 100,
@@ -404,7 +461,7 @@ export function POSTerminalScreen({ onGoToAttendance }: { onGoToAttendance?: () 
       discountAmount: totals.discountKobo / 100,
       total: totals.totalKobo / 100,
     };
-  }, [cart, taxRate, taxIncluded, taxEnabled, canDiscount, discountRate, discountEnabled]);
+  }, [cart, taxRate, taxIncluded, taxEnabled, canDiscount, discountRate, approvedDiscountRequest]);
   const totalItems = cart.reduce((sum, item) => sum + item.qty, 0);
   const cashNum = parseFloat(cashInput || '0');
   const change = cashNum - total;
@@ -433,6 +490,13 @@ export function POSTerminalScreen({ onGoToAttendance }: { onGoToAttendance?: () 
   const openCheckout = () => {
     if (cart.length === 0) {
       toast.error('Add at least one product before checkout');
+      return;
+    }
+    // A customer is required for every sale, not optional: stop here so
+    // the cashier picks an existing customer or adds a new one from the
+    // cart panel before any payment is taken.
+    if (!selectedCustomer) {
+      toast.error('Select or add a customer before checkout — every sale needs a customer');
       return;
     }
     // Never land on a tender that Settings has since switched off.
@@ -473,6 +537,12 @@ export function POSTerminalScreen({ onGoToAttendance }: { onGoToAttendance?: () 
   const processPayment = () => {
     if (cart.length === 0) {
       toast.error('Add at least one product before completing a sale');
+      return;
+    }
+    // Second guard (openCheckout is the first): a sale must never reach
+    // the staff picker without a customer attached.
+    if (!selectedCustomer) {
+      toast.error('Select or add a customer before completing a sale — every sale needs a customer');
       return;
     }
     if (payView === 'split' && !split.valid) {
@@ -521,8 +591,22 @@ export function POSTerminalScreen({ onGoToAttendance }: { onGoToAttendance?: () 
     return [{ method: 'cash' as const, amount: round2(total) }];
   };
 
+  /**
+   * Completes the sale after the staff passcode is verified. The caller
+   * (StaffSelectionModal) keeps its popup open with a spinner while this
+   * runs and only closes it once this resolves — the receipt screen is
+   * ready by then, because the saved order (with its lines and totals)
+   * is what the receipt is printed from. On failure this throws: the
+   * modal stays open with the error and a retry button, and the cart and
+   * idempotency key stay intact so retrying the same sale is recognised
+   * as the same checkout, not a second order.
+   */
   const handleStaffSelect = async (staff: Staff) => {
-    setIsStaffModalOpen(false);
+    // Guard, not just UI: the server rejects a sale without a customer
+    // too, but never build the payload without one.
+    if (!selectedCustomer) {
+      throw new Error('Select or add a customer before completing a sale — every sale needs a customer');
+    }
 
     // Intent only (Pass A): the server prices the sale from real product
     // prices + store tax/discount settings and validates these payment
@@ -530,13 +614,17 @@ export function POSTerminalScreen({ onGoToAttendance }: { onGoToAttendance?: () 
     const payload = {
       items: cart.map((item) => ({ productId: item.id, quantity: item.qty, size: item.selectedSize })),
       payments: buildPaymentLines(),
-      applyDiscount: discountEnabled && canDiscount,
+      // The discount rides on the approved request only: its id is what
+      // the server validates and spends. Without an approved request
+      // there is no discount, whatever the till shows.
+      applyDiscount: !!approvedDiscountRequest,
+      discountRequestId: approvedDiscountRequest?.id,
       // Intent only, and only meaningful when prices exclude tax: in
       // included mode the server extracts/records the tax portion and
       // ignores this either way, so send the honest off.
       taxEnabled: !taxIncluded && taxEnabled && canDiscount,
       staffId: staff.id,
-      customerId: selectedCustomer?.id,
+      customerId: selectedCustomer.id,
       branchId: activeBranch?.id,
     };
     const fingerprint = JSON.stringify(payload);
@@ -547,44 +635,41 @@ export function POSTerminalScreen({ onGoToAttendance }: { onGoToAttendance?: () 
       };
     }
 
-    try {
-      const order = await createOrder.mutateAsync({
-        ...payload,
-        idempotencyKey: checkoutKeyRef.current.key,
-      });
-      checkoutKeyRef.current = null;
+    const order = await createOrder.mutateAsync({
+      ...payload,
+      idempotencyKey: checkoutKeyRef.current.key,
+    });
+    checkoutKeyRef.current = null;
+    // The approval is spent on this order — drop it from the till state
+    // (do NOT cancel it: the server already marked it used).
+    setDiscountRequest(null);
 
-      setCompletedSaleData({
-        orderId: order.id,
-        orderNumber: order.orderNumber,
-        paymentMethod: order.paymentMethod || buildPaymentLabel(),
-        staffName: staff.name,
-        subtotal: order.subtotal,
-        tax: order.tax,
-        // Server snapshot of the rate/mode behind `tax` (fall back to
-        // current Settings only for orders saved before the snapshot).
-        taxRate: order.taxRate ?? taxRate,
-        taxIncluded: order.taxIncluded ?? taxIncluded,
-        discount: order.discount ?? 0,
-        discountRate: order.discountRate ?? 0,
-        total: order.total,
-        lines: order.items.map((item) => ({
-          name: item.productName,
-          quantity: item.quantity,
-          unitPrice: item.unitPrice,
-          totalPrice: item.totalPrice,
-          size: item.size ?? '',
-          sex: item.sex ?? '',
-        })),
-      });
+    setCompletedSaleData({
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      paymentMethod: order.paymentMethod || buildPaymentLabel(),
+      staffName: staff.name,
+      subtotal: order.subtotal,
+      tax: order.tax,
+      // Server snapshot of the rate/mode behind `tax` (fall back to
+      // current Settings only for orders saved before the snapshot).
+      taxRate: order.taxRate ?? taxRate,
+      taxIncluded: order.taxIncluded ?? taxIncluded,
+      discount: order.discount ?? 0,
+      discountRate: order.discountRate ?? 0,
+      total: order.total,
+      lines: order.items.map((item) => ({
+        name: item.productName,
+        quantity: item.quantity,
+        unitPrice: item.unitPrice,
+        totalPrice: item.totalPrice,
+        size: item.size ?? '',
+        sex: item.sex ?? '',
+      })),
+    });
 
-      setStage('success');
-      toast.success('Sale completed');
-    } catch {
-      // The interceptor already surfaces the server error; keep the cart and
-      // the idempotency key intact so retrying the same sale is recognised
-      // as the same checkout, not a second order.
-    }
+    setStage('success');
+    toast.success('Sale completed');
   };
 
   const handleReceiptClose = () => {
@@ -652,6 +737,38 @@ export function POSTerminalScreen({ onGoToAttendance }: { onGoToAttendance?: () 
     setSelectedCustomer(created);
   };
 
+  /**
+   * Ask for a discount for the open sale: % typed per sale, reason
+   * optional, requested by the PIN-verified staff member the modal
+   * verified in its staff step — the request is recorded under them.
+   */
+  const handleRequestDiscount = async (data: {
+    requestedRate: number;
+    reason?: string;
+    staffId: string;
+  }) => {
+    const request = await createDiscountRequest.mutateAsync({
+      requestedRate: data.requestedRate,
+      reason: data.reason,
+      staffId: data.staffId,
+      branchId: activeBranch?.id,
+      saleTotal: round2(total),
+      itemCount: totalItems,
+    });
+    setDiscountRequest(request);
+  };
+
+  /** Withdraw the open discount request (pending, approved, or rejected). */
+  const handleCancelDiscountRequest = () => {
+    if (!discountRequest) return;
+    // Only a live request needs cancelling on the server; a rejected one
+    // is already decided and just leaves the till state.
+    if (discountRequest.status === 'pending' || discountRequest.status === 'approved') {
+      cancelDiscountRequest.mutate(discountRequest.id);
+    }
+    setDiscountRequest(null);
+  };
+
   /** Prints the open cart as a pro-forma receipt (before payment). */
   const handlePrintReceipt = () => {
     const opened = printReceipt({
@@ -671,7 +788,7 @@ export function POSTerminalScreen({ onGoToAttendance }: { onGoToAttendance?: () 
       taxRate,
       taxIncluded,
       discount: discountAmount,
-      discountRate: discountEnabled && canDiscount ? discountRate : 0,
+      discountRate: approvedDiscountRequest?.requestedRate ?? 0,
       total,
     });
     if (!opened) toast.error('Pop-up blocked — allow pop-ups to print the receipt');
@@ -750,11 +867,11 @@ export function POSTerminalScreen({ onGoToAttendance }: { onGoToAttendance?: () 
     taxIncluded,
     taxEnabled,
     onToggleTax: () => setTaxEnabled((value) => !value),
-    discountRate,
-    discountAmount,
-    discountEnabled,
     canDiscount,
-    onToggleDiscount: () => setDiscountEnabled((value) => !value),
+    discountRequest,
+    discountAmount,
+    onRequestDiscount: () => setIsDiscountModalOpen(true),
+    onCancelDiscountRequest: handleCancelDiscountRequest,
     total,
   };
 
@@ -834,7 +951,10 @@ export function POSTerminalScreen({ onGoToAttendance }: { onGoToAttendance?: () 
           taxRate={taxRate}
           taxIncluded={taxIncluded}
           discountAmount={discountAmount}
-          discountRate={discountEnabled && canDiscount ? discountRate : 0}
+          discountRate={approvedDiscountRequest?.requestedRate ?? 0}
+          discountRequest={discountRequest}
+          onRequestDiscount={() => setIsDiscountModalOpen(true)}
+          onCancelDiscountRequest={handleCancelDiscountRequest}
           total={total}
           cashEnabled={cashEnabled}
           transferEnabled={transferEnabled}
@@ -918,6 +1038,17 @@ export function POSTerminalScreen({ onGoToAttendance }: { onGoToAttendance?: () 
         onAdd={handleAddCustomer}
       />
 
+      <DiscountRequestModal
+        isOpen={isDiscountModalOpen}
+        onClose={() => setIsDiscountModalOpen(false)}
+        suggestedRate={suggestedDiscountRate}
+        saleTotal={total}
+        staffList={staffList}
+        branchId={activeBranch?.id}
+        branchName={activeBranch?.name}
+        onSubmit={handleRequestDiscount}
+      />
+
       <StaffSelectionModal
         isOpen={isStaffModalOpen}
         onClose={() => setIsStaffModalOpen(false)}
@@ -941,7 +1072,7 @@ export function POSTerminalScreen({ onGoToAttendance }: { onGoToAttendance?: () 
         tax={completedSaleData?.tax ?? tax}
         subtotal={completedSaleData?.subtotal ?? subtotal}
         discount={completedSaleData?.discount ?? discountAmount}
-        discountRate={completedSaleData?.discountRate ?? (discountEnabled && canDiscount ? discountRate : 0)}
+        discountRate={completedSaleData?.discountRate ?? 0}
         taxRate={completedSaleData?.taxRate ?? taxRate}
         taxIncluded={completedSaleData?.taxIncluded ?? taxIncluded}
         paymentMethod={completedSaleData?.paymentMethod || ''}
