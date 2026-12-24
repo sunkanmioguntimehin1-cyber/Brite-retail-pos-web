@@ -152,6 +152,12 @@ const RESTOCKING_ACTIONS: { value: Order['status']; label: string; verb: string 
  * a branch login sees its branch's staff, and any-branch callers may
  * filter by any seller.
  */
+/**
+ * The Sales screen (renamed from Orders; the tab id, permission and order
+ * APIs underneath are unchanged). Discount requests used to be decided
+ * here, but they now live in the Requests module — notification links
+ * point at `/dashboard?section=requests&discountRequestId=…` instead.
+ */
 export function OrdersScreen() {
   const [search, setSearch]   = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
